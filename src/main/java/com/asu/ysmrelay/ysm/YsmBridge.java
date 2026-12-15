@@ -1,17 +1,13 @@
 package com.asu.ysmrelay.ysm;
 
-import com.elfmcys.ysm.capability.AuthModelsCapability;
 import com.elfmcys.ysm.capability.AuthModelsCapabilityProvider;
-import com.elfmcys.ysm.capability.ModelInfoCapabilityProvider;
-import com.elfmcys.ysm.capability.ModelSelectionService;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
 import com.elfmcys.ysm.model.service.ServerModelService;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
 import com.elfmcys.ysm.network.forge.SessionProtocolHandler;
 
+import java.lang.ref.WeakReference;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -24,22 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.fml.ModList;
 
-/**
- * 本 mod 与 YSM 3.0 的唯一接触面。
- *
- * <p>其余代码一律只依赖本类，不直接 import {@code com.elfmcys.ysm.*}。这样 YSM 原生库
- * 缺失、YSM 未安装、或 YSM 小版本变化时，只有这一处需要跟进。
- *
- * <p>用到的 YSM 公开入口（均已编译进 compileOnly dev jar）：
- * <ul>
- *   <li>{@link ServerModelService#catalog()} —— 服务端权威目录投影，提供 modelId → 容器文件。</li>
- *   <li>{@link ServerModelService#reload()} —— 重扫磁盘根目录，上传落盘后由它把新模型接进目录。</li>
- *   <li>{@link ManagedContainer#file()} —— 每个模型在磁盘上的容器文件，用于哈希去重与删除。</li>
- *   <li>{@link AuthModelsCapability} —— 每玩家授权集合（NBT 持久化），AUTH 根模型的可见性由它决定。</li>
- * </ul>
- *
- * <p>不在本类做出的决定：上传内容是否可信、配额、限速、谁有权限。这些属于 relay 自己的策略层。
- */
+/** YSM 目录与授权的服务端入口。索引只保留展示字段和来源路径，不持有容器、原生缓冲或世界。 */
 public final class YsmBridge {
     /** YSM 玩家模型主界面。用字符串而不是 import，理由见 {@link #isYsmPlayerModelScreen}。 */
     private static final String PLAYER_MODEL_SCREEN = "com.elfmcys.ysm.client.gui.PlayerModelScreen";
@@ -88,183 +69,118 @@ public final class YsmBridge {
         return ServerModelService.current().flatMap(ServerModelService::catalog);
     }
 
-    /**
-     * 服务端当前所有模型的 modelId。用于上传前的哈希去重：
-     * 命中即说明该模型已在服上，直接丢弃这次上传。
-     */
+    private record Model(String identity, String name, String address, Path file, boolean restricted) {}
+
+    private static WeakReference<Object> snapshot = new WeakReference<>(null);
+    private static Map<Hash256, Model> index = Map.of();
+
+    private static synchronized Map<Hash256, Model> models() {
+        var current = serverCatalog().map(ServerCatalog::catalog).orElse(null);
+        if (current == null) {
+            return Map.of();
+        }
+        if (snapshot.get() != current) {
+            var result = new LinkedHashMap<Hash256, Model>();
+            for (var record : current.byModelId().values()) {
+                var identity = YsmAccess.INSTANCE.identity(record.binding().content());
+                var entry = record.entry();
+                result.put(YsmAccess.key(identity), new Model(identity, entry.presentation().displayName(),
+                    entry.path().value(), YsmAccess.INSTANCE.sourceFile(record),
+                    entry.access() == com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess.AUTHORIZED));
+            }
+            index = Map.copyOf(result);
+            snapshot = new WeakReference<>(current);
+        }
+        return index;
+    }
+
     public static Set<Hash256> serverModelIds() {
-        return serverCatalog().map(catalog -> catalog.models().keySet()).orElseGet(Set::of);
+        return models().keySet();
     }
 
-    /**
-     * 服务端模型在磁盘上的容器文件。
-     *
-     * <p>只有由文件支撑的容器才有路径；内置模型（resident）会抛
-     * {@link IllegalStateException}，因此这里先做判定。
-     */
+    /** 单根 YSM 的访问权由 RestrictedModelList 决定，不能仅按目录名推断。 */
+    public static boolean restricted(Hash256 modelId) {
+        var model = models().get(modelId);
+        return model != null && model.restricted();
+    }
+
     public static Optional<Path> modelFile(Hash256 modelId) {
-        var catalog = serverCatalog().orElse(null);
-        if (catalog == null) {
-            return Optional.empty();
-        }
-        var container = catalog.find(modelId).orElse(null);
-        if (container == null || container.residentOnly()) {
-            return Optional.empty();
-        }
-        return Optional.of(container.file());
+        return Optional.ofNullable(models().get(modelId)).map(Model::file);
     }
 
-    /** 模型在 YSM 目录里的展示名（容器元数据里的 name），没有就返回空。 */
-    public static java.util.Optional<String> displayName(Hash256 modelId) {
-        var catalog = serverCatalog().orElse(null);
-        if (catalog == null) {
-            return java.util.Optional.empty();
-        }
-        var record = catalog.catalog().byModelId().get(modelId);
-        if (record == null) {
-            return java.util.Optional.empty();
-        }
-        var name = record.entry().presentation().displayName();
-        return name == null || name.isBlank() ? java.util.Optional.empty() : java.util.Optional.of(name);
+    public static Optional<String> identity(Hash256 modelId) {
+        return Optional.ofNullable(models().get(modelId)).map(Model::identity);
     }
 
-    /** 模型展示路径（root:相对路径），用于管理面列表。 */
+    public static Optional<String> displayName(Hash256 modelId) {
+        return Optional.ofNullable(models().get(modelId)).map(Model::name).filter(name -> !name.isBlank());
+    }
+
     public static Optional<String> displayPath(Hash256 modelId) {
-        return serverCatalog().flatMap(catalog -> catalog.find(modelId))
-            .map(container -> container.location().value());
+        return Optional.ofNullable(models().get(modelId)).map(Model::address);
     }
 
-    /** 目录里记录的全部模型包（含层级、显示名、封面），用于管理面分组。 */
     public static List<ModelPackDescriptor> serverPacks() {
         return serverCatalog().map(ServerCatalog::packs).orElseGet(List::of);
     }
 
-    /**
-     * 按容器文件反查 modelId。
-     *
-     * <p>上传落盘并 reload 之后，用写入路径反查 YSM 自己算出来的 modelId，
-     * 而不是我们上传时声明的哈希 —— 服务端只信自己重算的结果。
-     */
-    public static Optional<Hash256> modelIdOfFile(Path file) {
-        var catalog = serverCatalog().orElse(null);
-        if (catalog == null) {
-            return Optional.empty();
-        }
-        var absolute = file.toAbsolutePath().normalize();
-        for (var entry : catalog.models().entrySet()) {
-            var container = entry.getValue();
-            if (container.residentOnly()) {
-                continue;
-            }
-            if (container.file().toAbsolutePath().normalize().equals(absolute)) {
-                return Optional.of(entry.getKey());
-            }
-        }
-        return Optional.empty();
+    public static CompletableFuture<YsmAccess.Reload> reloadServerCatalog() {
+        return YsmAccess.INSTANCE.reload();
     }
 
-    /** 触发服务端目录重扫；上传落盘后必须调用。 */
-    public static CompletableFuture<ServerModelService.ReloadOutcome> reloadServerCatalog() {
-        return ServerModelService.instance().reload();
-    }
-
-    /** 服务端目录里全部 modelId → 容器文件，一次性快照，供去重与清理遍历。 */
     public static Map<Hash256, Path> serverFiles() {
         var result = new LinkedHashMap<Hash256, Path>();
-        var catalog = serverCatalog().orElse(null);
-        if (catalog == null) {
-            return result;
-        }
-        catalog.models().forEach((modelId, container) -> {
-            if (!container.residentOnly()) {
-                result.put(modelId, container.file());
+        models().forEach((key, model) -> {
+            if (model.file() != null) {
+                result.put(key, model.file());
             }
         });
         return result;
     }
 
-    // ---------------------------------------------------------------------
-    // 每玩家授权（YSM 原生 AUTH 根语义）
-    // ---------------------------------------------------------------------
-
-    /** 玩家已获得的模型授权集合；无 capability 时为空集合。 */
-    public static Set<Hash256> grantsOf(ServerPlayer player) {
-        return player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP)
-            .map(capability -> Set.copyOf(capability.getAuthModels()))
-            .orElseGet(Set::of);
+    /** 两代授权集合的元素类型不同，均按原生模型 ID 转为 relay 索引。 */
+    private static Map<Hash256, String> grantIdentities(ServerPlayer player) {
+        var result = new LinkedHashMap<Hash256, String>();
+        player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).ifPresent(capability -> {
+            Set<?> granted = capability.getAuthModels();
+            for (var id : granted) {
+                result.put(YsmAccess.key(id.toString()), id.toString());
+            }
+        });
+        return result;
     }
 
-    /** 授予玩家若干模型；返回真正写入的条目。 */
+    public static Set<Hash256> grantsOf(ServerPlayer player) {
+        return Set.copyOf(grantIdentities(player).keySet());
+    }
+
     public static List<Hash256> grant(ServerPlayer player, Collection<Hash256> modelIds) {
         var applied = new ArrayList<Hash256>();
-        player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).ifPresent(capability -> {
-            for (var modelId : modelIds) {
-                if (capability.containModel(modelId)) {
-                    continue;
-                }
-                capability.addModel(modelId);
-                applied.add(modelId);
+        for (var key : modelIds) {
+            var id = identity(key).orElse(null);
+            if (id != null && YsmAccess.INSTANCE.grant(player, id)) {
+                applied.add(key);
             }
-        });
+        }
         if (!applied.isEmpty()) {
             refreshGrants(player);
         }
         return applied;
     }
 
-    /** 收回玩家对若干模型的授权。若他正选着被收回的 auth 模型，自动回退默认模型。 */
     public static List<Hash256> revoke(ServerPlayer player, Collection<Hash256> modelIds) {
         var applied = new ArrayList<Hash256>();
-        player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).ifPresent(capability -> {
-            for (var modelId : modelIds) {
-                if (!capability.containModel(modelId)) {
-                    continue;
-                }
-                capability.removeModel(modelId);
-                applied.add(modelId);
+        var granted = grantIdentities(player);
+        for (var key : modelIds) {
+            var id = granted.get(key);
+            if (id != null && YsmAccess.INSTANCE.revoke(player, id)) {
+                applied.add(key);
             }
-        });
+        }
         if (!applied.isEmpty()) {
-            fallbackSelection(player, applied);
             refreshGrants(player);
         }
         return applied;
-    }
-
-    /**
-     * 授权被收回后，把仍选着该模型的玩家切回默认模型。
-     *
-     * <p>为什么必须做：授权只对 auth 根的模型生效。收回 grant 后该模型从这名玩家的目录里消失，
-     * 但服务端 selection 还指着它，客户端会停在「选着一个自己已经没有的模型」的状态。
-     * YSM 自己的 {@code ModelSelectionService.resolve} 只在模型从目录里彻底消失时才回退，
-     * 而 auth 模型对别人仍然在目录里，所以那条自愈路径不会触发。
-     *
-     * <p>公开模型（custom 根）不受 grant 影响，因此不触发回退。
-     */
-    private static void fallbackSelection(ServerPlayer player, Collection<Hash256> revoked) {
-        var catalog = serverCatalog().orElse(null);
-        if (catalog == null) {
-            return;
-        }
-        player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(selection -> {
-            var selected = selection.getModelId();
-            if (selected == null || !revoked.contains(selected) || selection.ignoresGrantsFor(selected)) {
-                return;
-            }
-            var authorizedRoot = catalog.find(selected)
-                .map(container -> container.location().rootKind() == CatalogRootKind.AUTH)
-                .orElse(false);
-            if (!authorizedRoot) {
-                return;
-            }
-            if (!ModelSelectionService.selectDefault(selection, catalog)) {
-                com.asu.ysmrelay.YsmRelay.LOGGER.warn(
-                    "[ysm-relay] {} 失去模型 {} 的授权，但目录里没有可回退的默认模型",
-                    player.getGameProfile().getName(), selected.toString().substring(0, 12));
-                return;
-            }
-            selection.markDirty();
-        });
     }
 
     /** 把授权变化同步到客户端；YSM 内部会重发该玩家的目录可见性。 */

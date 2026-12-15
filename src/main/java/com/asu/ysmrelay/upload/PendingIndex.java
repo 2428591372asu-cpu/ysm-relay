@@ -19,8 +19,7 @@ import com.elfmcys.ysm.model.domain.Hash256;
  * <p>{@link #current()} 在 {@code RelayBootstrap} 之前返回 {@link #EMPTY}
  * （永不命中、size 恒为 0），因此服务端刚起来的那一小段时间探测也不会空转。
  *
- * <p><b>不要在探测路径上调 {@link #add} / {@link #remove}</b>：那两个的调用方是审核队列。
- * 探测是多玩家并发进来的，索引的写入必须由队列自己串行保证。
+ * 索引只读，所有变更由队列持久化后发布。
  */
 public interface PendingIndex {
     /** 空实现：没有审核队列时的默认值。 */
@@ -35,15 +34,6 @@ public interface PendingIndex {
             return 0;
         }
 
-        @Override
-        public void add(Hash256 modelId, String reviewId) {
-            // 没有队列，收到什么都不该记
-        }
-
-        @Override
-        public void remove(Hash256 modelId) {
-            // 同上
-        }
     };
 
     /** 这份内容是不是已经在等服主审核。 */
@@ -52,11 +42,6 @@ public interface PendingIndex {
     /** 当前排队条数。用于「队列满 → REJECTED_QUEUE_FULL」的判定。 */
     int size();
 
-    /** 入队时由审核队列调用。 */
-    void add(Hash256 modelId, String reviewId);
-
-    /** 审核结束（批准 / 拒绝 / 过期）时由审核队列调用。 */
-    void remove(Hash256 modelId);
 
     /** 启动时装一次；传 {@code null} 等于卸回空实现。 */
     static void install(PendingIndex index) {

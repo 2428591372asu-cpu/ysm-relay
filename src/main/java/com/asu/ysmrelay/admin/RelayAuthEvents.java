@@ -14,12 +14,28 @@ import net.minecraftforge.fml.common.Mod;
  * 读一次 {@code AuthModelsCapability} 并同步给客户端。因此我们只要在握手之前把 capability 写对，
  * 就不需要抢在 YSM 之后重推。{@code PlayerLoggedInEvent} 早于那次握手。
  *
- * <p>这里刻意不在 tick 里轮询：矩阵变化由命令路径主动 {@code applyAll}，登录由本类补一次，
- * 没有第三条会改变授权的事实来源。
+ * <p>目录异步发布后再核对一次，覆盖登录时目录未就绪和上传者已离线的情况。
  */
 @Mod.EventBusSubscriber(modid = YsmRelay.MOD_ID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class RelayAuthEvents {
     private RelayAuthEvents() {}
+    private static java.lang.ref.WeakReference<Object> lastCatalog = new java.lang.ref.WeakReference<>(null);
+
+    @SubscribeEvent
+    public static void onCatalog(net.minecraftforge.event.TickEvent.ServerTickEvent event) {
+        var server = event.getServer();
+        if (event.phase != net.minecraftforge.event.TickEvent.Phase.END || server.getTickCount() % 20 != 0
+            || !YsmRelay.ysmCompatible()) {
+            return;
+        }
+        var catalog = YsmBridge.serverCatalog().map(c -> c.catalog()).orElse(null);
+        if (catalog != lastCatalog.get()) {
+            lastCatalog = new java.lang.ref.WeakReference<>(catalog);
+            if (catalog != null) {
+                AuthAdmin.get().applyAll(server);
+            }
+        }
+    }
 
     @SubscribeEvent
     public static void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {

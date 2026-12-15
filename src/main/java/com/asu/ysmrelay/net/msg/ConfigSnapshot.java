@@ -13,6 +13,8 @@ import net.minecraftforge.network.NetworkEvent;
 public final class ConfigSnapshot {
     public final boolean rejectAllUploads;
     public final boolean allowAutoUpload;
+    /** 当前玩家的上传资格，与管理员可修改的全服开关分开。 */
+    public final boolean canUpload;
     public final boolean autoApprove;
     public final boolean autoSync;
     public final int autoSyncMinIntervalSeconds;
@@ -44,9 +46,10 @@ public final class ConfigSnapshot {
         int autoSyncMinIntervalSeconds, int chunkBytes, long maxModelBytes, long autoApproveMaxBytes,
         boolean canConfigure, boolean canApprove, boolean canManage, int autoUploadScanSeconds,
         int effectiveLevel, boolean host, java.util.Map<String, Integer> optionLevels, int listMaxEntries,
-        int maxPendingPerPlayer, int uploadMode) {
+        int maxPendingPerPlayer, int uploadMode, boolean canUpload) {
         this.rejectAllUploads = rejectAllUploads;
         this.allowAutoUpload = allowAutoUpload;
+        this.canUpload = canUpload;
         this.autoApprove = autoApprove;
         this.autoSync = autoSync;
         this.autoSyncMinIntervalSeconds = autoSyncMinIntervalSeconds;
@@ -65,6 +68,11 @@ public final class ConfigSnapshot {
         this.uploadMode = uploadMode;
     }
 
+    public boolean canAutoUpload() {
+        return canUpload && allowAutoUpload && !rejectAllUploads && effectiveLevel > 0 && !host
+            && (uploadMode == 1 || uploadMode == 2);
+    }
+
     /** 某个选项需要的等级；没登记按 3 处理（只有服主）。 */
     public int requiredLevel(String option) {
         return optionLevels.getOrDefault(option, 3);
@@ -78,6 +86,7 @@ public final class ConfigSnapshot {
     public static void encode(ConfigSnapshot message, FriendlyByteBuf buffer) {
         buffer.writeBoolean(message.rejectAllUploads);
         buffer.writeBoolean(message.allowAutoUpload);
+        buffer.writeBoolean(message.canUpload);
         buffer.writeBoolean(message.autoApprove);
         buffer.writeBoolean(message.autoSync);
         buffer.writeVarInt(message.autoSyncMinIntervalSeconds);
@@ -103,6 +112,7 @@ public final class ConfigSnapshot {
     public static ConfigSnapshot decode(FriendlyByteBuf buffer) {
         var rejectAll = buffer.readBoolean();
         var allowAutoUpload = buffer.readBoolean();
+        var canUpload = buffer.readBoolean();
         var autoApprove = buffer.readBoolean();
         var autoSync = buffer.readBoolean();
         var syncInterval = buffer.readVarInt();
@@ -121,7 +131,7 @@ public final class ConfigSnapshot {
         var levels = readLevels(buffer);
         return new ConfigSnapshot(rejectAll, allowAutoUpload, autoApprove, autoSync, syncInterval, chunkBytes,
             maxModelBytes, approveCap, canConfigure, canApprove, canManage, scanSeconds, effectiveLevel, host,
-            levels, listMax, pendingPerPlayer, uploadMode);
+            levels, listMax, pendingPerPlayer, uploadMode, canUpload);
     }
 
     private static java.util.Map<String, Integer> readLevels(FriendlyByteBuf buffer) {
@@ -138,6 +148,8 @@ public final class ConfigSnapshot {
 
     public static void handle(ConfigSnapshot message, Supplier<NetworkEvent.Context> contextSupplier) {
         var context = contextSupplier.get();
-        com.asu.ysmrelay.client.ClientSettings.accept(message);
+        if (com.asu.ysmrelay.client.ClientSettings.connected(context.getNetworkManager())) {
+            com.asu.ysmrelay.client.ClientSettings.accept(message);
+        }
     }
 }

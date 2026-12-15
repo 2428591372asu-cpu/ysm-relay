@@ -42,7 +42,16 @@ public final class ClientAutoUpload {
     /** 监听失败时的兜底轮询间隔（秒）。 */
     private static final int FALLBACK_POLL_SECONDS = 30;
 
+    private static final java.util.concurrent.ExecutorService IO = java.util.concurrent.Executors
+        .newSingleThreadExecutor(task -> {
+            var thread = new Thread(task, "ysm-relay-autoscan");
+            thread.setDaemon(true);
+            return thread;
+        });
     private static int tickCounter;
+    private static long generation;
+    private static boolean rescan;
+    private static int retryTicks;
     private static volatile boolean scanning;
     private static volatile boolean welcomeScanned;
     private static volatile long lastScanMillis;
@@ -95,41 +104,59 @@ public final class ClientAutoUpload {
         } catch (IOException failure) {
             LOGGER.warn("[ysm-relay] 写入客户端配置失败", failure);
         }
+        ClientUploads.cancelAutomatic();
+        reset();
+    }
+
+    static void reset() {
+        generation++;
+        watchFailed = false;
+        welcomeScanned = false;
+        rescan = false;
+        tickCounter = retryTicks = 0;
+        lastScanMillis = 0;
         stopWatch();
+        CACHE.clear();
+    }
+
+    static boolean allowed() {
+        var config = ClientSettings.current().orElse(null);
+        return config != null && config.canAutoUpload() && Minecraft.getInstance().player != null
+            && !ClientSettings.isRelayMissing();
+    }
+
+    static void acknowledge(String id) {
+        IO.execute(() -> {
+            var seen = loadSeen();
+            if (seen.add(id)) {
+                saveSeen(seen);
+            }
+        });
     }
 
     @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END) {
+        if (event.phase != TickEvent.Phase.END) return;
+        if (!allowed()) {
+            if (welcomeScanned || watchService != null) reset();
             return;
         }
-        var minecraft = Minecraft.getInstance();
-        if (minecraft.player == null) {
-            welcomeScanned = false;
-            stopWatch();
-            return;
-        }
-        if (ClientUploads.busy()) {
-            return;
-        }
-        if (ClientSettings.disabledByServer()) {
-            stopWatch();
-            return;
-        }
-        var snapshot = ClientSettings.current().orElse(null);
-        if (snapshot != null && (!snapshot.allowAutoUpload || snapshot.uploadMode == 0)) {
-            // 服务端不允许，或当前是审批模式：不扫目录。
-            stopWatch();
-            return;
+        if (ClientUploads.busy()) return;
+        var snapshot = ClientSettings.current().orElseThrow();
+        if (retryTicks > 0 && --retryTicks == 0) rescan = true;
+        if (rescan && !scanning && System.currentTimeMillis() - lastScanMillis >= 1000L) {
+            rescan = false;
+            scanOnce();
         }
         var folder = folder();
         if (folder == null || !Files.isDirectory(folder)) {
             stopWatch();
             return;
         }
-        var pollSeconds = snapshot == null ? 0 : snapshot.autoUploadScanSeconds;
+        var pollSeconds = snapshot.autoUploadScanSeconds;
         var first = !welcomeScanned;
         if (pollSeconds > 0 || watchFailed) {
+            if (watchService != null) stopWatch();
             // 轮询模式
             var interval = Math.max(1, pollSeconds > 0 ? pollSeconds : FALLBACK_POLL_SECONDS);
             if (first || ++tickCounter >= interval * 20) {
@@ -192,7 +219,9 @@ public final class ClientAutoUpload {
                 }
                 // 复制中的文件先等一拍，避免读到半截内容
                 Thread.sleep(800L);
-                scanOnce();
+                Minecraft.getInstance().execute(() -> {
+                    if (watchService == service) rescan = true;
+                });
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -225,12 +254,15 @@ public final class ClientAutoUpload {
     }
 
     private static void scanOnce() {
-        if (scanning) {
+        if (!allowed()) return;
+        if (scanning || ClientUploads.busy()) {
+            rescan = true;
             return;
         }
         // 监听 + 复制会产生密集事件，最短 1 秒一次，避免同一批文件被扫几十遍
         var now = System.currentTimeMillis();
         if (now - lastScanMillis < 1000L) {
+            rescan = true;
             return;
         }
         lastScanMillis = now;
@@ -239,7 +271,9 @@ public final class ClientAutoUpload {
             return;
         }
         scanning = true;
-        var thread = new Thread(() -> {
+        var ticket = generation;
+        var connection = Minecraft.getInstance().getConnection();
+        IO.execute(() -> {
             try {
                 var seen = loadSeen();
                 var fresh = new ArrayList<Path>();
@@ -260,7 +294,7 @@ public final class ClientAutoUpload {
                                 id = ModelIdentity.of(file).toString();
                                 CACHE.put(file, new CachedFile(id, size, modified));
                             }
-                        } catch (IOException | RuntimeException invalid) {
+                        } catch (IOException | RuntimeException | LinkageError invalid) {
                             continue;
                         }
                         if (seen.contains(id)) {
@@ -270,18 +304,20 @@ public final class ClientAutoUpload {
                         fresh.add(file);
                     }
                 }
-                saveSeen(seen);
                 if (!fresh.isEmpty()) {
-                    Minecraft.getInstance().execute(() -> ClientUploads.enqueue(fresh));
+                    Minecraft.getInstance().execute(() -> {
+                        if (ticket == generation && connection != null && Minecraft.getInstance().getConnection() == connection
+                            && folder.equals(folder()) && allowed() && ClientUploads.enqueue(fresh, true) != null) {
+                            retryTicks = 20 * FALLBACK_POLL_SECONDS;
+                        }
+                    });
                 }
             } catch (IOException failure) {
                 LOGGER.warn("[ysm-relay] 扫描自动上传目录失败", failure);
             } finally {
                 scanning = false;
             }
-        }, "ysm-relay-autoscan");
-        thread.setDaemon(true);
-        thread.start();
+        });
     }
 
     private static Properties load() {
@@ -321,7 +357,13 @@ public final class ClientAutoUpload {
         var file = seenFile();
         try {
             Files.createDirectories(file.getParent());
-            Files.write(file, List.copyOf(seen), StandardCharsets.UTF_8);
+            var temporary = Files.createTempFile(file.getParent(), "client-seen", ".tmp");
+            try {
+                Files.write(temporary, List.copyOf(seen), StandardCharsets.UTF_8);
+                Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
         } catch (IOException failure) {
             LOGGER.warn("[ysm-relay] 写入已上传记录失败", failure);
         }

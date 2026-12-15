@@ -19,16 +19,20 @@ public final class UploadPanelOpener {
     /** 进服时重置「服务端有没有 relay」的判定，并主动问一次快照。 */
     @SubscribeEvent
     public static void onLoggingIn(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingIn event) {
+        ClientUploads.reset();
+        ClientAutoUpload.reset();
+        LocalPreviews.reset();
         ClientSettings.clear();
-        ClientLists.clear();
         ClientSettings.request();
     }
 
     /** 断开连接时清掉快照，避免把上一个服的设置带到下一个服。 */
     @SubscribeEvent
     public static void onLoggingOut(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        ClientUploads.reset();
+        ClientAutoUpload.reset();
+        LocalPreviews.reset();
         ClientSettings.clear();
-        ClientLists.clear();
     }
 
     @SubscribeEvent
@@ -38,6 +42,8 @@ public final class UploadPanelOpener {
         }
         var minecraft = Minecraft.getInstance();
         ClientSettings.noteTick(minecraft);
+        ClientUploads.tick();
+        LocalPreviews.tick();
         while (UploadPanelKeys.OPEN_PANEL.consumeClick()) {
             // 没进世界之前没有模型根可扫，也不该弹面板。
             if (minecraft.player == null) {

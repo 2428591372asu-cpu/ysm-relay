@@ -2,6 +2,7 @@ package com.asu.ysmrelay.upload;
 
 import com.asu.ysmrelay.admin.AuthAdmin;
 import com.asu.ysmrelay.config.RelayConfig;
+import com.asu.ysmrelay.config.RelayLists;
 import com.asu.ysmrelay.config.RelayPermissions;
 import com.asu.ysmrelay.net.RelayNetwork;
 import com.asu.ysmrelay.net.msg.ProbeReply;
@@ -10,6 +11,7 @@ import com.asu.ysmrelay.net.msg.UploadProbe;
 import com.asu.ysmrelay.net.msg.UploadProgress;
 import com.asu.ysmrelay.net.msg.UploadResult;
 import com.asu.ysmrelay.ysm.YsmBridge;
+import com.asu.ysmrelay.ysm.YsmAccess;
 
 import com.elfmcys.ysm.model.domain.Hash256;
 
@@ -122,28 +124,27 @@ public final class UploadService {
     // 1. 探测
     // ------------------------------------------------------------------
 
-    public void onProbe(ServerPlayer player, UploadProbe probe) {
-        sweepStagingOnce();
+    /** 设置快照和上传检查共用同一套权限判断，禁止上传时不启动本地扫描。 */
+    public static boolean canUpload(ServerPlayer player) {
+        return playerDenial(player) == null;
+    }
 
+    private static ProbeReply playerDenial(ServerPlayer player) {
         // 最高优先级：「拒绝一切上传」压过其它所有开关。
         if (RelayConfig.rejectAllUploads()) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "本服已关闭模型上传"));
-            return;
+            return ProbeReply.denied(UploadResult.REJECTED_POLICY, "本服已关闭模型上传");
         }
         // 拉黑名单：只拒收这些人之后上传的模型，已经入库的不动。
         var blocked = RelayConfig.blockedUploaders();
         if (!blocked.isEmpty() && blocked.contains(RelayPermissions.uuidOf(player))) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "你已被本服禁止上传模型"));
-            return;
+            return ProbeReply.denied(UploadResult.REJECTED_POLICY, "你已被本服禁止上传模型");
         }
         if (!RelayConfig.ALLOW_PLAYER_UPLOAD.get()) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "本服没有开启玩家模型上传"));
-            return;
+            return ProbeReply.denied(UploadResult.REJECTED_POLICY, "本服没有开启玩家模型上传");
         }
         // 0 级 = 被管理员禁用，任何上传路径都不放行（白名单也不行）。
         if (RelayPermissions.effectiveLevel(player) <= 0) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "你已被管理员禁用 relay 功能"));
-            return;
+            return ProbeReply.denied(UploadResult.REJECTED_POLICY, "你已被管理员禁用 relay 功能");
         }
         // 白名单玩家：免审核、免个人配额、免权限等级；资源类守卫（总闸、拉黑、体积、总量）照样成立。
         var whitelisted = RelayPermissions.isUploadWhitelisted(player);
@@ -151,58 +152,88 @@ public final class UploadService {
         // 用模组三级，不再混用原版 op 等级。
         if (!whitelisted && requiredLevel > 0
             && RelayPermissions.effectiveLevel(player) < requiredLevel) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "你没有上传模型的权限"));
-            return;
+            return ProbeReply.denied(UploadResult.REJECTED_POLICY, "你没有上传模型的权限");
         }
-        if (probe.size <= 0L) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_IDENTITY, "文件为空"));
-            return;
+        return null;
+    }
+
+    /** 探测和真正落盘各检查一次，覆盖传输期间的权限、队列与配额变更。 */
+    private static ProbeReply checkPolicy(ServerPlayer player, long size) {
+        var denial = playerDenial(player);
+        if (denial != null) return denial;
+        var whitelisted = RelayPermissions.isUploadWhitelisted(player);
+        if (size <= 0L) {
+            return ProbeReply.denied(UploadResult.REJECTED_IDENTITY, "文件为空");
         }
         // 全自动模式下，超过「自动同意上限」的文件直接拒收，不浪费带宽。
         if (RelayConfig.uploadMode().equals("full")) {
             var autoCap = RelayConfig.autoApproveMaxBytes();
-            if (autoCap > 0L && probe.size > autoCap) {
-                reply(player, ProbeReply.denied(UploadResult.REJECTED_QUOTA,
-                    "超过自动模式上限 " + mib(autoCap) + "，本服当前是全自动模式，请改用审批模式或让服主调整"));
-                return;
+            if (autoCap > 0L && size > autoCap) {
+                return ProbeReply.denied(UploadResult.REJECTED_QUOTA,
+                    "超过自动模式上限 " + formatSize(autoCap) + "，本服当前是全自动模式，请改用审批模式或让服主调整");
             }
         }
         var limit = RelayConfig.maxModelBytes();
-        if (limit > 0L && probe.size > limit) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_QUOTA,
-                "模型超过上限 " + (limit / (1024L * 1024L)) + " MB"));
-            return;
+        if (limit > 0L && size > limit) {
+            return ProbeReply.denied(UploadResult.REJECTED_QUOTA,
+                "模型超过上限 " + formatSize(limit));
         }
 
-        // 配额按 UploadRegistry 里记录的上传量算，不遍历磁盘：服主手动放进目录的模型不占玩家配额。
-        var perPlayer = RelayConfig.maxBytesPerPlayer();
-        if (!whitelisted && perPlayer > 0L) {
-            var used = UploadRegistry.get().bytesBy(player.getUUID().toString());
-            if (used + probe.size > perPlayer) {
-                reply(player, ProbeReply.denied(UploadResult.REJECTED_QUOTA, "超出个人配额：已用 " + mib(used)
-                    + "，本次 " + mib(probe.size) + "，上限 " + mib(perPlayer)));
-                return;
+        var quota = quotaFailure(RelayPermissions.uuidOf(player), size, whitelisted);
+        if (quota != null) {
+            return ProbeReply.denied(UploadResult.REJECTED_QUOTA, quota);
+        }
+        // 已可直接入库的文件无需占用待审名额。
+        var cap = RelayConfig.autoApproveMaxBytes();
+        if (whitelisted || (!RelayConfig.uploadMode().equals("review") && (cap <= 0L || size <= cap))) {
+            return null;
+        }
+        var pendingMax = RelayConfig.maxPendingCount();
+        if (pendingMax > 0 && PendingIndex.current().size() >= pendingMax) {
+            return ProbeReply.denied(UploadResult.REJECTED_QUEUE_FULL,
+                "待审核的模型已经攒到上限 " + pendingMax + " 个，请等服主处理");
+        }
+        // 审批模式下每人的待审上限：超过就不许再传，直到服主处理掉前面那几个。
+        var perPlayerPending = RelayConfig.maxPendingPerPlayer();
+        if (perPlayerPending > 0) {
+            var mine = PendingQueue.get().countByUploader(RelayPermissions.uuidOf(player));
+            if (mine >= perPlayerPending) {
+                return ProbeReply.denied(UploadResult.REJECTED_QUEUE_FULL,
+                    "你已有 " + mine + " 个模型在等待审核（上限 " + perPlayerPending + " 个），请等服主处理");
             }
         }
-        var total = RelayConfig.maxTotalBytes();
-        if (total > 0L) {
-            long used = 0L;
-            for (var entry : UploadRegistry.get().all()) {
-                used += entry.size();
-            }
-            if (used + probe.size > total) {
-                reply(player, ProbeReply.denied(UploadResult.REJECTED_QUOTA,
-                    "服务端上传总量已满：已用 " + mib(used) + " / " + mib(total)));
-                return;
-            }
+        return null;
+    }
+
+    private static boolean allowAutomatic() {
+        return RelayConfig.allowAutoUpload() && !RelayConfig.uploadMode().equals("review");
+    }
+
+    public void onProbe(ServerPlayer player, UploadProbe probe) {
+        java.util.function.Consumer<ProbeReply> respond = result -> reply(player, result.forRequest(probe.requestId));
+        if (probe.automatic && !allowAutomatic()) {
+            respond.accept(ProbeReply.denied(UploadResult.REJECTED_POLICY, "当前设置不允许自动上传"));
+            return;
+        }
+        sweepStagingOnce();
+
+        // 手工重扫也可能已经收录了此前的提交，或服主已自行移走对应文件。
+        if (!pendingCommits.isEmpty()) {
+            var loaded = YsmBridge.serverModelIds();
+            pendingCommits.entrySet().removeIf(item -> loaded.contains(item.getKey()) || !Files.exists(item.getValue()));
+        }
+        var denial = checkPolicy(player, probe.size);
+        if (denial != null) {
+            respond.accept(denial);
+            return;
         }
         var extension = extensionOf(probe.fileName);
         if (extension == null) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_IDENTITY, "不支持的文件类型，只收 " + ALLOWED_EXTENSIONS));
+            respond.accept(ProbeReply.denied(UploadResult.REJECTED_IDENTITY, "不支持的文件类型，只收 " + ALLOWED_EXTENSIONS));
             return;
         }
         if (!YsmBridge.serverReady()) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "服务端模型服务还没起来"));
+            respond.accept(ProbeReply.denied(UploadResult.REJECTED_POLICY, "服务端模型服务还没起来"));
             return;
         }
 
@@ -210,53 +241,33 @@ public final class UploadService {
         try {
             declared = new Hash256(probe.blake3);
         } catch (RuntimeException invalid) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_IDENTITY, "模型标识长度不正确"));
+            respond.accept(ProbeReply.denied(UploadResult.REJECTED_IDENTITY, "模型标识长度不正确"));
             return;
         }
 
         // 服主删过的模型会进禁止上传名单。不拦这一步的话，下一次探测会把被删的模型原样收回来，
         // 删除等于没删 —— 这是管理面和上传通道之间必须有的那条线。
         if (AuthAdmin.get().isBlocked(declared)) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "这个模型已被服主删除并禁止上传"));
+            respond.accept(ProbeReply.denied(UploadResult.REJECTED_POLICY, "这个模型已被服主删除并禁止上传"));
             return;
         }
 
         // 精确判重：catalog 的键就是模型标识，命中说明磁盘上已经有同一份内容。
         if (YsmBridge.serverModelIds().contains(declared)) {
-            reply(player, ProbeReply.denied(UploadResult.ALREADY_AVAILABLE, "服务端已有相同内容的模型"));
+            respond.accept(ProbeReply.denied(UploadResult.ALREADY_AVAILABLE, "服务端已有相同内容的模型"));
             return;
         }
         // 已落盘但还没进目录的那一份也要拦，否则 500ms 重扫窗口内重传会落两个文件。
         if (pendingCommits.containsKey(declared)) {
-            reply(player, ProbeReply.denied(UploadResult.ALREADY_AVAILABLE, "同一个模型正在入库，请稍后再试"));
+            respond.accept(ProbeReply.denied(UploadResult.ALREADY_AVAILABLE, "同一个模型正在入库，请稍后再试"));
             return;
         }
         // 第四处判重：内容是「待服主审核」状态时，catalog 里没有它、pendingCommits 也已经清空，
         // 前两处一起漏。少了这一处，同一份内容会被第二个人完整重传一遍，服主要审两遍，
         // 批准其中一个时另一个成为孤儿文件。
         if (PendingIndex.current().contains(declared)) {
-            reply(player, ProbeReply.denied(UploadResult.ALREADY_AVAILABLE, "同一内容的模型正在等待服主审核"));
+            respond.accept(ProbeReply.denied(UploadResult.ALREADY_AVAILABLE, "同一内容的模型正在等待服主审核"));
             return;
-        }
-        // 待审队列满：probe 阶段就拒，客户端一个字节都不用传。
-        // autoApprove 打开时队列恒空（size 恒 0），这条不会误伤。
-        var pendingMax = RelayConfig.maxPendingCount();
-        if (pendingMax > 0 && PendingIndex.current().size() >= pendingMax) {
-            reply(player, ProbeReply.denied(UploadResult.REJECTED_QUEUE_FULL,
-                "待审核的模型已经攒到上限 " + pendingMax + " 个，请等服主处理"));
-            return;
-        }
-        // 审批模式下每人的待审上限：超过就不许再传，直到服主处理掉前面那几个。
-        if (!whitelisted) {
-            var perPlayerPending = RelayConfig.maxPendingPerPlayer();
-            if (perPlayerPending > 0) {
-                var mine = PendingQueue.get().countByUploader(RelayPermissions.uuidOf(player));
-                if (mine >= perPlayerPending) {
-                    reply(player, ProbeReply.denied(UploadResult.REJECTED_QUEUE_FULL,
-                        "你已有 " + mine + " 个模型在等待审核（上限 " + perPlayerPending + " 个），请等服主处理"));
-                    return;
-                }
-            }
         }
         // 磁盘剩余下限：必须在创建任何暂存文件之前判 —— 先 open() 再判的话磁盘上会先多一个空文件，
         // 而且「拒收且暂存目录零文件」这条验收就做不到了。
@@ -266,14 +277,14 @@ public final class UploadService {
             try {
                 Files.createDirectories(staging);
                 var free = Files.getFileStore(staging).getUsableSpace();
-                if (free < freeFloor) {
-                    reply(player, ProbeReply.denied(UploadResult.REJECTED_QUOTA,
-                        "服务端磁盘剩余 " + mib(free) + "，低于保留下限 " + mib(freeFloor) + "，暂时不收新模型"));
+                if (probe.size > free - freeFloor) {
+                    respond.accept(ProbeReply.denied(UploadResult.REJECTED_QUOTA,
+                        "服务端磁盘剩余 " + formatSize(free) + "，收下后将低于保留下限 " + formatSize(freeFloor) + "，暂时不收新模型"));
                     return;
                 }
             } catch (IOException failure) {
                 LOGGER.warn("[ysm-relay] 无法读取暂存目录所在磁盘的剩余空间 {}", staging, failure);
-                reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "服务端无法确认磁盘剩余空间"));
+                respond.accept(ProbeReply.denied(UploadResult.REJECTED_POLICY, "服务端无法确认磁盘剩余空间"));
                 return;
             }
         }
@@ -282,9 +293,9 @@ public final class UploadService {
         var stagingCap = RelayConfig.maxStagingBytes();
         if (stagingCap > 0L) {
             var used = stagingUsage();
-            if (used + probe.size > stagingCap) {
-                reply(player, ProbeReply.denied(UploadResult.REJECTED_QUOTA,
-                    "服务端暂存区已用 " + mib(used) + " / " + mib(stagingCap) + "，本次需要 " + mib(probe.size)));
+            if (probe.size > stagingCap - used) {
+                respond.accept(ProbeReply.denied(UploadResult.REJECTED_QUOTA,
+                    "服务端暂存区已用 " + formatSize(used) + " / " + formatSize(stagingCap) + "，本次需要 " + formatSize(probe.size)));
                 return;
             }
         }
@@ -293,26 +304,26 @@ public final class UploadService {
         // 前面那些守卫放在锁外，是为了让临界区里只剩「一次 IO + 两个 put」。
         synchronized (probeLock) {
             if (byPlayer.containsKey(player.getUUID())) {
-                reply(player, ProbeReply.denied(UploadResult.REJECTED_BUSY, "你已有一次上传正在进行"));
+                respond.accept(ProbeReply.denied(UploadResult.REJECTED_BUSY, "你已有一次上传正在进行"));
                 return;
             }
 
             var transferId = nextTransferId.getAndIncrement();
             var stagingFile = RelayPaths.stagingRoot().resolve(transferId + extension);
             var upload = new ServerUpload(player.getUUID(), transferId, probe.blake3, probe.fileName, stagingFile,
-                probe.size);
+                probe.size, probe.requestId, probe.automatic);
             try {
                 upload.open();
             } catch (IOException failure) {
                 LOGGER.warn("[ysm-relay] 无法创建暂存文件 {}", stagingFile, failure);
-                reply(player, ProbeReply.denied(UploadResult.REJECTED_POLICY, "服务端无法写入暂存目录"));
+                respond.accept(ProbeReply.denied(UploadResult.REJECTED_POLICY, "服务端无法写入暂存目录"));
                 return;
             }
 
             byPlayer.put(player.getUUID(), upload);
             byTransfer.put(transferId, upload);
             // 三参版把服主配的上行速率一并下发；客户端据此让出，服务端只做超速观测。
-            reply(player, ProbeReply.allowed(transferId, RelayConfig.safeChunkBytes(),
+            respond.accept(ProbeReply.allowed(transferId, RelayConfig.safeChunkBytes(),
                 RelayConfig.maxUploadBytesPerSecond()));
         }
     }
@@ -355,16 +366,15 @@ public final class UploadService {
                 "收到的字节数与声明不符（" + upload.received() + " / " + upload.expectedSize + "）");
             return;
         }
-        byPlayer.remove(upload.playerId);
-        byTransfer.remove(upload.transferId);
+        // 导入完成前仍可取消。旧任务不得提交或清除重试创建的新传输。
         rateWindows.remove(upload.transferId);
         conversions().submit(() -> importAsync(player, upload));
     }
 
     /** 客户端主动放弃这次传输。释放槽位、删掉暂存文件，并回一条 CANCELLED。 */
-    public void onAbort(ServerPlayer player, long transferId) {
-        var upload = byTransfer.get(transferId);
-        if (upload == null || !upload.playerId.equals(player.getUUID())) {
+    public void onAbort(ServerPlayer player, long requestId, long transferId) {
+        var upload = byPlayer.get(player.getUUID());
+        if (upload == null || upload.requestId != requestId || (transferId != 0 && upload.transferId != transferId)) {
             return;
         }
         abort(player, upload, UploadResult.CANCELLED, "上传已取消");
@@ -421,60 +431,54 @@ public final class UploadService {
     // ------------------------------------------------------------------
 
     private void importAsync(ServerPlayer player, ServerUpload upload) {
+        boolean handedOff = false;
         try {
-            var target = RelayConfig.targetAuthRoot() ? RelayPaths.authRoot() : RelayPaths.uploadRoot();
-            Files.createDirectories(target);
             var declared = new Hash256(upload.declaredModelId);
-
-            // 判重：catalog 里有、或刚写完还没重扫（pendingCommits），都算已有。
-            if (YsmBridge.serverModelIds().contains(declared) || pendingCommits.containsKey(declared)) {
-                complete(player, upload, UploadResult.ALREADY_AVAILABLE, declared.bytes(), "",
-                    "服务端已有相同内容的模型");
+            var identity = ModelIdentity.inspect(upload.stagingFile, true);
+            var digest = SourceStamp.digest(upload.stagingFile);
+            if (!YsmAccess.key(identity).equals(declared)) {
+                complete(player, upload, UploadResult.REJECTED_IDENTITY, null, "",
+                    "上传文件的模型标识与声明不符，请重新扫描");
                 return;
             }
-
-            var format = ModelIdentity.detect(upload.stagingFile);
-
-            // 当前格式容器（YSGP2）：YSM 把它当「成品直放容器」，准入要求内嵌预览。
-            // 没有预览的话，放进 custom 也只会在重扫时被拒（日志里是
-            // Direct model container has no embedded preview），所以这里先自己验。
-            if (format == ModelIdentity.Format.CURRENT_CONTAINER) {
-                var container = com.elfmcys.ysm.model.storage.ManagedContainer.openDirect(upload.stagingFile,
-                    com.elfmcys.ysm.model.catalog.source.CatalogLocation.DEFAULT);
+            var extension = ModelIdentity.detect(upload.stagingFile) == ModelIdentity.Format.CURRENT_CONTAINER
+                ? ".mxc" : extensionOf(upload);
+            var server = player.getServer();
+            if (server == null || !server.isRunning()) {
+                return;
+            }
+            // 解析在转换线程完成。玩家、目录和配置只在服务器线程访问，和审批命令顺序提交。
+            server.execute(() -> {
                 try {
-                    if (!container.modelId().equals(declared)) {
-                        complete(player, upload, UploadResult.REJECTED_IDENTITY, null, "",
-                            "容器声明的模型标识与上传声明不符");
-                        return;
+                    if (byTransfer.get(upload.transferId) == upload && server.getPlayerList().getPlayer(upload.playerId) == player) {
+                        submit(player, upload, declared, identity, upload.stagingFile, extension, digest);
                     }
-                    try {
-                        com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission
-                            .requireEmbeddedPreview(container);
-                    } catch (IOException noPreview) {
-                        complete(player, upload, UploadResult.REJECTED_IDENTITY, null, "",
-                            "这个容器没有内嵌预览，YSM 不会把它当作成品模型接收");
-                        return;
-                    }
+                } catch (RuntimeException | LinkageError failure) {
+                    LOGGER.warn("[ysm-relay] 提交上传失败 transfer={}", upload.transferId, failure);
+                    complete(player, upload, UploadResult.FAILED_CONVERSION, null, "", "提交模型失败，请检查服务端日志");
                 } finally {
-                    container.representation().close();
+                    finishImport(upload);
                 }
-                submit(player, upload, declared, upload.stagingFile, ".mxc");
-                return;
-            }
-
-            // 旧版容器与压缩包：不要自己转码。YSM 自己会把 custom 下的 .ysm/.zip 当作
-            // 「模型源」导入并建立索引，这条路不要求内嵌预览；而我们事先转码出来的成品
-            // 会被当成直放容器，一旦缺预览就被拒。原样投放即可。
-            submit(player, upload, declared, upload.stagingFile, extensionOf(upload));
-        } catch (Throwable failure) {
+            });
+            handedOff = true;
+        } catch (IOException | RuntimeException | LinkageError failure) {
             LOGGER.warn("[ysm-relay] 导入上传内容失败 transfer={}", upload.transferId, failure);
-            complete(player, upload, UploadResult.FAILED_CONVERSION, null, "", String.valueOf(failure.getMessage()));
+            complete(player, upload, UploadResult.FAILED_CONVERSION, null, "",
+                "YSM 无法读取该模型，请检查文件格式与内嵌预览");
         } finally {
-            upload.discard();
+            if (!handedOff) {
+                finishImport(upload);
+            }
         }
     }
 
     /** 保留原始扩展名，YSM 的发现逻辑按扩展名决定走哪条导入路径。 */
+    private void finishImport(ServerUpload upload) {
+        byPlayer.remove(upload.playerId, upload);
+        byTransfer.remove(upload.transferId, upload);
+        upload.discard();
+    }
+
     private static String extensionOf(ServerUpload upload) {
         var name = upload.originalName == null ? "" : upload.originalName.toLowerCase(Locale.ROOT);
         for (var allowed : ALLOWED_EXTENSIONS) {
@@ -496,8 +500,23 @@ public final class UploadService {
      * <p>落盘时保留玩家原始文件名（重名加序号），因此 YSM 列表里显示的是正常名字而不是
      * 一串模型标识。文件名只做最小清理：去路径分隔符、非法字符与控制字符。
      */
-    void submit(ServerPlayer player, ServerUpload upload, Hash256 modelId, java.nio.file.Path source,
-        String extension) {
+    private void submit(ServerPlayer player, ServerUpload upload, Hash256 modelId, String identity,
+        Path source, String extension, String digest) {
+        // 多个后台导入任务可能在同一次探测时都未命中。落盘前按已核验的 ID 再判重。
+        if (pendingCommits.containsKey(modelId) || PendingQueue.get().contains(modelId)
+            || YsmBridge.serverModelIds().contains(modelId)) {
+            complete(player, upload, UploadResult.ALREADY_AVAILABLE, modelId.bytes(), "", "模型已入库或待审");
+            return;
+        }
+        var denial = checkPolicy(player, upload.expectedSize);
+        if (denial != null) {
+            complete(player, upload, denial.status, null, "", denial.message);
+            return;
+        }
+        if (!YsmBridge.serverReady() || AuthAdmin.get().isBlocked(modelId) || (upload.automatic && !allowAutomatic())) {
+            complete(player, upload, UploadResult.REJECTED_POLICY, null, "", "当前上传策略已变更");
+            return;
+        }
         var cap = RelayConfig.autoApproveMaxBytes();
         var mode = RelayConfig.uploadMode();
         // 白名单永远免审；否则看模式：review 全待审，auto/full 在上限内免审。
@@ -505,42 +524,49 @@ public final class UploadService {
         var auto = RelayPermissions.isUploadWhitelisted(player)
             || (!mode.equals("review") && (cap <= 0L || upload.expectedSize <= cap));
         if (auto) {
-            var destination = RelayConfig.targetAuthRoot() ? RelayPaths.authRoot() : RelayPaths.uploadRoot();
             try {
-                Files.createDirectories(destination);
-                var landed = land(source, destination, safeName(upload.originalName, modelId, extension));
-                pendingCommits.put(modelId, landed);
-                requestReload();
-                UploadRegistry.get().record(modelId, player, upload.originalName, upload.expectedSize);
-                grantToUploader(player, modelId);
-                long size = -1L;
-                try {
-                    size = Files.size(landed);
-                } catch (IOException ignored) {
-                    // 统计不到不影响结果
-                }
+                var landed = publish(source, modelId, identity, digest, upload.originalName, extension,
+                    RelayPermissions.uuidOf(player), player.getGameProfile().getName(), upload.expectedSize, null);
                 complete(player, upload, UploadResult.COMMITTED, modelId.bytes(),
                     landed.getFileName().toString(), "");
                 LOGGER.info("[ysm-relay] 玩家 {} 上传模型成功 id={} path={} size={}",
-                    player.getGameProfile().getName(), modelId, landed, size);
+                    player.getGameProfile().getName(), modelId, landed, upload.expectedSize);
             } catch (IOException failure) {
                 LOGGER.warn("[ysm-relay] 模型落盘失败 transfer={}", upload.transferId, failure);
-                complete(player, upload, UploadResult.FAILED_CONVERSION, null, "", "服务端无法写入模型目录");
+                complete(player, upload, UploadResult.FAILED_CONVERSION, null, "", placementFailure(failure));
             }
             return;
         }
         // 审批模式：内容先进待审目录，服主决定之后才进 catalog。
         try {
-            var reviewId = UUID.randomUUID().toString().substring(0, 8);
-            var directory = PendingQueue.directoryOf(reviewId);
-            Files.createDirectories(directory);
-            var target = land(source, directory, safeName(upload.originalName, modelId, extension));
+            Files.createDirectories(PendingQueue.root());
+            String reviewId;
+            Path directory;
+            do {
+                reviewId = UUID.randomUUID().toString().substring(0, 8);
+                directory = PendingQueue.directoryOf(reviewId);
+            } while (Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                || PendingQueue.get().find(reviewId) != null);
+            Files.createDirectory(directory);
             var hash = modelId.toString();
-            PendingQueue.get().add(new PendingQueue.Entry(reviewId, hash, player.getUUID().toString(),
-                player.getGameProfile().getName(), upload.originalName, upload.expectedSize,
-                reviewId + "/" + target.getFileName(), System.currentTimeMillis()));
+            Path target = null;
+            PendingQueue.Entry submitted;
+            try {
+                target = land(source, directory, safeName(upload.originalName, modelId, extension), null);
+                submitted = new PendingQueue.Entry(reviewId, hash, RelayPermissions.uuidOf(player),
+                    player.getGameProfile().getName(), upload.originalName, upload.expectedSize,
+                    reviewId + "/" + target.getFileName(), System.currentTimeMillis(), identity, digest);
+                PendingQueue.get().add(submitted);
+            } catch (IOException | RuntimeException failure) {
+                if (target != null) {
+                    Files.deleteIfExists(target);
+                }
+                Files.deleteIfExists(directory);
+                throw failure;
+            }
             complete(player, upload, UploadResult.PENDING_REVIEW, modelId.bytes(), reviewId,
                 "已收下，等待服主审核");
+            RelayLists.reviewChanged(player.getServer(), submitted, false);
             LOGGER.info("[ysm-relay] {} 的上传进入待审队列 review={} id={}",
                 player.getGameProfile().getName(), reviewId, hash);
         } catch (IOException failure) {
@@ -549,105 +575,128 @@ public final class UploadService {
         }
     }
 
-    /**
-     * 模式切成自动/全自动后，把队列里已经存在的条目按新规则处理一遍。
-     *
-     * <p>不处理的话，切档只影响之后的新上传，队列里那批会一直躺着——这正是玩家看到的
-     * 「切了自动模式，之前传的还得手动批」。
-     *
-     * @return 处理结果的简短描述
-     */
-    public String drainPending(String mode) {
-        var cap = RelayConfig.autoApproveMaxBytes();
-        var approved = 0;
-        var rejected = 0;
-        var kept = 0;
-        for (var entry : PendingQueue.get().list()) {
-            var underCap = cap <= 0L || entry.size() <= cap;
-            if (underCap) {
-                approve(entry.reviewId());
-                approved++;
-            } else if (mode.equals("full")) {
-                reject(entry.reviewId());
-                rejected++;
-            } else {
-                // 自动同意档：超上限的继续等人批
-                kept++;
-            }
-        }
-        var summary = "[ysm-relay] 切到 " + mode + " 档，队列处理：批准 " + approved
-            + "，拒绝 " + rejected + "，仍需人工 " + kept;
-        LOGGER.info(summary);
-        return summary;
-    }
-
-    /** 本人撤回一条待审：内容直接删掉，不进禁止上传名单。 */
-    public String withdraw(String reviewId, java.util.UUID uploaderId) {
-        if (!PendingQueue.validReviewId(reviewId)) {
-            return "编号不合法";
-        }
-        var entry = PendingQueue.get().find(reviewId);
-        if (entry == null) {
-            return "没有这个待审条目";
-        }
-        var removed = PendingQueue.get().withdraw(reviewId, uploaderId.toString());
-        if (removed == null) {
-            return "只能取消自己上传的内容";
-        }
-        return "已取消 " + reviewId + "（" + removed.fileName() + "）";
-    }
-
-    /** 批准一条待审：把文件搬进模型根、记台账、触发重扫，并通知上传者。 */
-    public String approve(String reviewId) {
-        if (!PendingQueue.validReviewId(reviewId)) {
-            return "编号不合法";
-        }
-        var entry = PendingQueue.get().find(reviewId);
-        if (entry == null) {
-            return "没有这个待审条目";
-        }
-        var directory = PendingQueue.directoryOf(reviewId);
+    /** 只在服务端主线程提交。新台账和原待审记录都持久化后，才允许发布目录和发送成功回执。 */
+    private Path publish(Path source, Hash256 hash, String identity, String sha256, String name, String extension,
+            String owner, String ownerName, long size, PendingQueue.Entry review) throws IOException {
+        var registry = UploadRegistry.get();
+        var previous = registry.find(hash).orElse(null);
+        boolean restricted = RelayConfig.targetAuthRoot();
+        var root = restricted ? RelayPaths.authRoot() : RelayPaths.uploadRoot();
+        Files.createDirectories(root);
+        Path landed = land(source, root, safeName(name, hash, extension), identity);
+        boolean recorded = false;
         try {
-            var files = Files.list(directory).filter(Files::isRegularFile).toList();
-            if (files.isEmpty()) {
-                PendingQueue.get().removeEntry(reviewId);
-                deleteQuietly(directory);
-                return "待审文件已丢失，记录已清理";
+            var stamp = SourceStamp.bind(landed, sha256);
+            registry.put(new UploadRegistry.Entry(hash.toString(), owner, ownerName, name, size,
+                System.currentTimeMillis(), stamp, restricted));
+            recorded = true;
+            if (review != null) {
+                PendingQueue.get().discard(review);
             }
-            var target = RelayConfig.targetAuthRoot() ? RelayPaths.authRoot() : RelayPaths.uploadRoot();
-            Files.createDirectories(target);
-            var source = files.get(0);
-            var destination = land(source, target,
-                safeName(entry.fileName(), Hash256.parse(entry.modelId()),
-                    extensionOfName(source.getFileName().toString())));
-            var hash = Hash256.parse(entry.modelId());
-            pendingCommits.put(hash, destination);
-            UploadRegistry.get().record(hash, entry.uploaderId(), entry.uploaderName(), entry.fileName(),
-                entry.size());
-            PendingQueue.get().removeEntry(reviewId);
-            deleteQuietly(directory);
-            requestReload();
-            notifyUploader(entry, "你的模型已被服主批准入库：" + entry.fileName());
-            return "已批准 " + reviewId + "（" + entry.fileName() + "）";
         } catch (IOException | RuntimeException failure) {
-            LOGGER.warn("[ysm-relay] 批准待审失败 review={}", reviewId, failure);
-            return "批准失败：" + failure.getMessage();
+            try {
+                if (recorded) {
+                    if (previous == null) {
+                        registry.remove(hash);
+                    } else {
+                        registry.put(previous);
+                    }
+                }
+            } catch (IOException | RuntimeException rollback) {
+                failure.addSuppressed(rollback);
+                LOGGER.error("[ysm-relay] 台账回滚失败，请检查模型 {}", hash, rollback);
+            }
+            try {
+                Files.deleteIfExists(landed);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+                LOGGER.error("[ysm-relay] 未能清理未提交的模型 {}", landed, cleanup);
+            }
+            throw failure;
+        }
+        pendingCommits.put(hash, landed);
+        requestReload();
+        return landed;
+    }
+
+    private static String quotaFailure(String owner, long size, boolean whitelist) {
+        var registry = UploadRegistry.get();
+        var limits = new UploadQuota(RelayConfig.maxBytesPerPlayer(), RelayConfig.maxTotalBytes());
+        var used = limits.perPlayer() > 0 && !whitelist ? registry.bytesBy(owner) : 0;
+        var all = limits.total() > 0 ? registry.totalBytes() : 0;
+        return switch (limits.check(size, used, all, whitelist)) {
+            case PERSONAL -> "超出个人配额，已用 " + formatSize(used) + "，本次 " + formatSize(size) + "，上限 " + formatSize(limits.perPlayer());
+            case TOTAL -> "服务端上传总量已满，已用 " + formatSize(all) + " / " + formatSize(limits.total());
+            case NONE -> null;
+        };
+    }
+
+    String commitReview(PendingQueue.Entry requested, ReviewSnapshot snapshot) throws IOException {
+        var entry = PendingQueue.get().find(requested.reviewId());
+        if (entry == null || !entry.equals(requested.withDigest(snapshot.sha256()))) {
+            return "申请已处理或内容已变更";
+        }
+        var hash = Hash256.parse(entry.modelId());
+        if (!YsmBridge.serverReady() || AuthAdmin.get().isBlocked(hash)) {
+            return "目录未就绪或模型已被禁止上传";
+        }
+        if (YsmBridge.serverModelIds().contains(hash) || pendingCommits.containsKey(hash)) {
+            return "相同模型已经入库";
+        }
+        long maximum = RelayConfig.maxModelBytes();
+        if (entry.size() <= 0 || (maximum > 0 && entry.size() > maximum)) {
+            return "模型超过当前单文件上限";
+        }
+        var owner = UUID.fromString(entry.uploaderId()).toString();
+        var denial = quotaFailure(owner, entry.size(), RelayConfig.uploadWhitelist().contains(owner));
+        if (denial != null) {
+            return denial;
+        }
+        publish(snapshot.file(), hash, snapshot.identity(), snapshot.sha256(), entry.fileName(),
+            extensionOfName(snapshot.file().getFileName().toString()), owner, entry.uploaderName(), entry.size(), entry);
+        notifyUploader(entry, "你的模型已被服主批准入库：" + entry.fileName());
+        return null;
+    }
+
+    public record Removal(boolean removed, String message) {}
+
+    public Removal withdraw(String reviewId, java.util.UUID uploaderId) {
+        if (!PendingQueue.validReviewId(reviewId)) {
+            return new Removal(false, "编号不合法");
+        }
+        var entry = PendingQueue.get().find(reviewId);
+        if (entry == null) {
+            return new Removal(false, "没有这个待审条目");
+        }
+        try {
+            var removed = PendingQueue.get().withdraw(reviewId, uploaderId.toString());
+            if (removed == null) return new Removal(false, "只能取消自己上传的内容");
+            RelayLists.reviewChanged(net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer(), removed, false);
+            return new Removal(true, "已取消 " + reviewId + "（" + removed.fileName() + "）");
+        } catch (IOException failure) {
+            LOGGER.warn("[ysm-relay] 撤回待审保存失败 {}", reviewId, failure);
+            return new Removal(false, "撤回失败，无法保存待审队列，原申请已保留");
         }
     }
 
     /** 拒绝一条待审：删掉内容并把记录摘掉。 */
-    public String reject(String reviewId) {
+    public Removal reject(String reviewId) {
         if (!PendingQueue.validReviewId(reviewId)) {
-            return "编号不合法";
+            return new Removal(false, "编号不合法");
         }
         var entry = PendingQueue.get().find(reviewId);
         if (entry == null) {
-            return "没有这个待审条目";
+            return new Removal(false, "没有这个待审条目");
         }
-        PendingQueue.get().removeEntry(reviewId);
-        deleteQuietly(PendingQueue.directoryOf(reviewId));
+        try {
+            PendingQueue.get().discard(entry);
+        } catch (IOException failure) {
+            LOGGER.warn("[ysm-relay] 拒绝待审保存失败 {}", reviewId, failure);
+            return new Removal(false, "拒绝失败，无法保存待审队列，原申请已保留");
+        }
+        RelayLists.reviewChanged(net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer(), entry, false);
         notifyUploader(entry, "你的模型被服主拒绝了：" + entry.fileName());
-        return "已拒绝 " + reviewId + "（" + entry.fileName() + "）";
+        return new Removal(true, "已拒绝 " + reviewId + "（" + entry.fileName() + "）");
     }
 
     /** 批准/拒绝之后告诉上传者（他可能已经离线，此时静默跳过）。 */
@@ -682,32 +731,6 @@ public final class UploadService {
         });
     }
 
-    /**
-     * 落 auth 根时，上传者自己必须先拿到授权。
-     *
-     * <p>否则会出现「传完自己都用不了」：auth 根的模型对谁都不可见，必须靠 grants 白名单。
-     * 这条是「上传即私有」路径的必要收尾，漏了会让私有上传功能看起来像坏的。
-     *
-     * <p>授权要动玩家 capability，必须回服务器线程做。
-     */
-    private static void grantToUploader(ServerPlayer player, Hash256 modelId) {
-        if (!RelayConfig.targetAuthRoot()) {
-            return;
-        }
-        var server = player.getServer();
-        if (server == null) {
-            return;
-        }
-        server.execute(() -> {
-            try {
-                YsmBridge.grant(player, java.util.List.of(modelId));
-            } catch (RuntimeException failure) {
-                LOGGER.warn("[ysm-relay] 给上传者 {} 补授权失败 id={}", player.getGameProfile().getName(), modelId,
-                    failure);
-            }
-        });
-    }
-
     // ------------------------------------------------------------------
     // 重扫合并 + 暂存清理
     // ------------------------------------------------------------------
@@ -730,7 +753,7 @@ public final class UploadService {
     }
 
     private void runReload() {
-        // 先快照：这一轮重扫一定看得见快照之前落盘的每一个文件，用它来判定输赢。
+        // 重扫失败时保留暂存标记。仅在等待或重扫期间确有新提交时再启动下一轮。
         var verifying = Map.copyOf(pendingCommits);
         try {
             while (true) {
@@ -743,7 +766,9 @@ public final class UploadService {
             var outcome = YsmBridge.reloadServerCatalog().join();
             LOGGER.info("[ysm-relay] 目录重扫完成 success={} models={} errors={}",
                 outcome.success(), outcome.modelCount(), outcome.errorCount());
-            verifyCommits(verifying);
+            if (outcome.success()) {
+                verifyCommits(verifying);
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Throwable failure) {
@@ -751,20 +776,14 @@ public final class UploadService {
         } finally {
             reloadScheduled.set(false);
             // 这一轮重扫之后才落盘的提交没被快照覆盖，补一轮。
-            if (!pendingCommits.isEmpty()) {
+            if (pendingCommits.entrySet().stream().anyMatch(item ->
+                !item.getValue().equals(verifying.get(item.getKey())))) {
                 requestReload();
             }
         }
     }
 
-    /**
-     * 重扫完成后核对每个刚落盘的文件是不是真的进了目录。
-     *
-     * <p>反查询问的是 YSM 自己算出来的 modelId（{@code modelIdOfFile} 按容器文件匹配），
-     * 不是我们上传时声明的值 —— 服务端只信自己重扫的结果。
-     *
-     * <p>查不到 = 同内容的更早一份已经在服上，这一份是死文件：删掉，让磁盘占用与目录一致。
-     */
+    /** 按 YSM 实际登记的逻辑来源核对，扫描尚未收录时保留源文件。 */
     private void verifyCommits(Map<Hash256, Path> verifying) {
         for (var entry : verifying.entrySet()) {
             var modelId = entry.getKey();
@@ -774,10 +793,12 @@ public final class UploadService {
             }
             if (!Files.exists(file)) {
                 // 文件已经不在了（外部删除或上次启动清理），这里无事可做。
-                UploadRegistry.get().remove(modelId);
+                // 目录和台账可能已被新提交复用，不能按旧快照的 ID 清除归属。
+                LOGGER.warn("[ysm-relay] 目录重扫前文件已移走，保留台账以便核对 id={}", modelId);
                 continue;
             }
-            var committed = YsmBridge.modelIdOfFile(file).filter(modelId::equals).isPresent();
+            var committed = YsmBridge.modelFile(modelId).map(path -> path.toAbsolutePath().normalize())
+                .filter(file.toAbsolutePath().normalize()::equals).isPresent();
             if (committed) {
                 LOGGER.info("[ysm-relay] 入库确认 id={} file={}", modelId, file.getFileName());
                 continue;
@@ -822,7 +843,7 @@ public final class UploadService {
     // ------------------------------------------------------------------
 
     /** 转换线程池；第一次用到时按配置容量建一次。 */
-    private ExecutorService conversions() {
+    ExecutorService conversions() {
         var running = conversions;
         if (running != null) {
             return running;
@@ -902,7 +923,7 @@ public final class UploadService {
                 window.warned = true;
                 LOGGER.warn("[ysm-relay] transfer={} 实测上行 {}/s，超过配置 {} 的 {} 倍；"
                         + "不中断（丢片会让整条传输作废），仅记录以便归因",
-                    upload.transferId, mib((long) observed), mib(cap), RATE_WARN_FACTOR);
+                    upload.transferId, formatSize((long) observed), formatSize(cap), RATE_WARN_FACTOR);
             }
         }
         window.reset(now);
@@ -958,9 +979,12 @@ public final class UploadService {
      * <p>{@link #uniqueTarget} 只保证「此刻不重名」，两个人同时上传同名文件时仍可能选到同一个
      * 落点。所以这里不用 REPLACE_EXISTING：撞上了就重新挑一个名字再试。
      */
-    private static Path land(Path source, Path directory, String fileName) throws IOException {
+    private static Path land(Path source, Path directory, String fileName, String identity) throws IOException {
         for (var attempt = 0; attempt < 8; attempt++) {
             var candidate = uniqueTarget(directory, fileName);
+            if (identity != null) {
+                YsmAccess.INSTANCE.checkDestination(candidate, identity, directory.equals(RelayPaths.authRoot()));
+            }
             try {
                 Files.move(source, candidate);
                 return candidate;
@@ -969,6 +993,11 @@ public final class UploadService {
             }
         }
         throw new IOException("无法在目标目录里找到不重名的文件名：" + fileName);
+    }
+
+    private static String placementFailure(IOException failure) {
+        return failure.getMessage() != null && failure.getMessage().startsWith("YSM RestrictedModelList")
+            ? failure.getMessage() : "服务端无法写入模型目录";
     }
 
     /** 重名时加序号，绝不覆盖已在目录里的文件。 */
@@ -1000,8 +1029,10 @@ public final class UploadService {
     }
 
     /** 把字节数格式化成给人看的 MB。只用于提示文本，不参与任何配额判定。 */
-    private static String mib(long bytes) {
-        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KiB", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MiB", bytes / (1024.0 * 1024.0));
     }
 
     private static String extensionOf(String fileName) {

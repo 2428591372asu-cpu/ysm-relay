@@ -6,7 +6,6 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
 
-import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.fml.loading.FMLPaths;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,7 +14,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -30,8 +28,7 @@ import java.util.Optional;
  * <p>为什么要自己存：YSM 的 {@code CatalogRecord} 只有 modelId / 路径 / 访问策略 / 展示信息，
  * 没有「来源」这一维。服主问「这个模型是谁传的」时，目录里答不上来。
  *
- * <p>为什么要按 modelId 索引：modelId 是内容哈希，不是文件名。玩家把同一个模型改名再传一次，
- * modelId 不变，台账仍然是一条，不会分裂成两条记录。
+ * <p>modelId 只是目录索引。旧台账没有文件凭据，仍显示和计费，但不能自行删除。
  *
  * <p>写入是整文件替换（先写临时文件再原子移动），因为条目数量在几十到几百量级，
  * 比维护增量日志简单且不会出现半截 JSON。
@@ -48,10 +45,14 @@ public final class UploadRegistry {
 
     /** 一条上传记录。{@code modelId} 是 64 位十六进制，方便直接进 JSON 和对比。 */
     public record Entry(String modelId, String uploaderId, String uploaderName, String fileName, long size,
-        long uploadedAt) {
+        long uploadedAt, SourceStamp source, boolean grantPending) {
+        public Entry withSource(SourceStamp stamp, boolean pending) {
+            return new Entry(modelId, uploaderId, uploaderName, fileName, size, uploadedAt, stamp, pending);
+        }
     }
 
     private final Map<String, Entry> entries = new LinkedHashMap<>();
+    private final LedgerFile ledger = new LedgerFile();
     private boolean loaded;
 
     private UploadRegistry() {}
@@ -64,24 +65,12 @@ public final class UploadRegistry {
         return stateDir().resolve("uploads.json");
     }
 
-    /** 记录一次成功落盘的上传。覆盖同 modelId 的旧记录（后传的算数）。 */
-    public synchronized void record(Hash256 modelId, ServerPlayer uploader, String fileName, long size) {
+    /** 保存成功后才发布到内存。审批和迁移失败时可用原条目恢复。 */
+    public synchronized void put(Entry entry) throws IOException {
         loadOnce();
-        var key = modelId.toString();
-        entries.put(key, new Entry(key, uploader.getUUID().toString(), uploader.getGameProfile().getName(),
-            fileName == null ? "" : fileName, size, System.currentTimeMillis()));
-        save();
-    }
-
-    /** 按 UUID 记账：批准待审时上传者可能已经离线。 */
-    public synchronized void record(Hash256 modelId, String uploaderId, String uploaderName, String fileName,
-        long size) {
-        loadOnce();
-        var key = modelId.toString();
-        entries.put(key, new Entry(key, uploaderId == null ? "" : uploaderId,
-            uploaderName == null ? "" : uploaderName, fileName == null ? "" : fileName, size,
-            System.currentTimeMillis()));
-        save();
+        var next = new LinkedHashMap<>(entries);
+        next.put(entry.modelId().toLowerCase(java.util.Locale.ROOT), entry);
+        save(next);
     }
 
     public synchronized Optional<Entry> find(Hash256 modelId) {
@@ -98,13 +87,29 @@ public final class UploadRegistry {
     }
 
     /** 删掉一条记录；模型被服主删除时调用。 */
-    public synchronized boolean remove(Hash256 modelId) {
+    public synchronized boolean remove(Hash256 modelId) throws IOException {
         loadOnce();
-        var removed = entries.remove(modelId.toString()) != null;
-        if (removed) {
-            save();
+        var next = new LinkedHashMap<>(entries);
+        if (next.remove(modelId.toString()) == null) {
+            return false;
         }
-        return removed;
+        save(next);
+        return true;
+    }
+
+    synchronized List<Entry> awaitingGrant(String uploaderId) {
+        loadOnce();
+        return entries.values().stream().filter(entry -> entry.grantPending()
+            && entry.uploaderId().equalsIgnoreCase(uploaderId)).toList();
+    }
+
+    public synchronized long totalBytes() {
+        loadOnce();
+        long total = 0;
+        for (var entry : entries.values()) {
+            total = UploadQuota.add(total, entry.size());
+        }
+        return total;
     }
 
     /** 某个玩家上传过多少字节。用于配合上传配额。 */
@@ -112,8 +117,8 @@ public final class UploadRegistry {
         loadOnce();
         var total = 0L;
         for (var entry : entries.values()) {
-            if (entry.uploaderId().equals(uploaderId)) {
-                total += entry.size();
+            if (entry.uploaderId().equalsIgnoreCase(uploaderId)) {
+                total = UploadQuota.add(total, entry.size());
             }
         }
         return total;
@@ -134,28 +139,26 @@ public final class UploadRegistry {
             var json = Files.readString(file, StandardCharsets.UTF_8);
             List<Entry> list = GSON.fromJson(json, new TypeToken<List<Entry>>() {}.getType());
             if (list == null) {
+                ledger.markIncomplete();
                 return;
             }
             for (var entry : list) {
-                if (entry != null && entry.modelId() != null && !entry.modelId().isEmpty()) {
-                    entries.put(entry.modelId(), entry);
+                if (entry == null || entry.modelId() == null || !entry.modelId().matches("[0-9a-fA-F]{64}")
+                    || entry.uploaderId() == null || entry.size() < 0) {
+                    ledger.markIncomplete();
+                    continue;
                 }
+                entries.put(entry.modelId().toLowerCase(java.util.Locale.ROOT), entry);
             }
         } catch (IOException | RuntimeException failure) {
-            LOGGER.warn("[ysm-relay] 读取上传台账失败，按空台账继续：{}", file, failure);
+            ledger.markIncomplete();
+            LOGGER.warn("[ysm-relay] 读取上传台账失败，下次保存前将备份原文件 {}", file, failure);
         }
     }
 
-    private void save() {
-        var file = stateFile();
-        try {
-            Files.createDirectories(file.getParent());
-            var json = GSON.toJson(new ArrayList<>(entries.values()));
-            var temporary = file.resolveSibling(file.getFileName() + ".tmp");
-            Files.writeString(temporary, json, StandardCharsets.UTF_8);
-            Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException failure) {
-            LOGGER.warn("[ysm-relay] 写入上传台账失败：{}", file, failure);
-        }
+    private void save(Map<String, Entry> next) throws IOException {
+        ledger.write(stateFile(), GSON.toJson(new ArrayList<>(next.values())));
+        entries.clear();
+        entries.putAll(next);
     }
 }

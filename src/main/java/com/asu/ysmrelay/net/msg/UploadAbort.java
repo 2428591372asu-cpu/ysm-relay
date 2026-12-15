@@ -12,18 +12,21 @@ import net.minecraftforge.network.NetworkEvent;
  * 玩家紧接着再传一次就会拿到 {@code REJECTED_BUSY}，表现为「取消之后传不了了」。
  */
 public final class UploadAbort {
+    public final long requestId;
     public final long transferId;
 
-    public UploadAbort(long transferId) {
+    public UploadAbort(long requestId, long transferId) {
+        this.requestId = requestId;
         this.transferId = transferId;
     }
 
     public static void encode(UploadAbort message, FriendlyByteBuf buffer) {
+        buffer.writeVarLong(message.requestId);
         buffer.writeVarLong(message.transferId);
     }
 
     public static UploadAbort decode(FriendlyByteBuf buffer) {
-        return new UploadAbort(buffer.readVarLong());
+        return new UploadAbort(buffer.readVarLong(), buffer.readVarLong());
     }
 
     public static void handle(UploadAbort message, Supplier<NetworkEvent.Context> contextSupplier) {
@@ -32,6 +35,6 @@ public final class UploadAbort {
         if (sender == null) {
             return;
         }
-        UploadService.instance().onAbort(sender, message.transferId);
+        UploadService.instance().onAbort(sender, message.requestId, message.transferId);
     }
 }

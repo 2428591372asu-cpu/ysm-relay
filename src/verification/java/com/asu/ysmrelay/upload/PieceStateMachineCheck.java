@@ -49,6 +49,8 @@ public final class PieceStateMachineCheck {
             lastWithoutEnoughBytesIsNotComplete(workspace);
             enoughBytesWithoutLastIsNotComplete(workspace);
             discardRemovesStagingFile(workspace);
+            preserveIncompleteLedger(workspace);
+            reviewPicture(workspace);
         } finally {
             deleteTree(workspace);
         }
@@ -234,6 +236,65 @@ public final class PieceStateMachineCheck {
         }
         System.out.println("PieceStateMachineCheck: FAIL");
         System.exit(1);
+    }
+
+    private static void preserveIncompleteLedger(Path workspace) throws IOException {
+        var folder = workspace.resolve("ledger");
+        var path = folder.resolve("uploads.json");
+        var ledger = new LedgerFile();
+        ledger.write(path, "[1]");
+        ledger.write(path, "[2]");
+        check("ledger: replace", "[2]".equals(Files.readString(path)));
+        Files.writeString(path, "[damaged");
+        ledger.markIncomplete();
+        ledger.write(path, "[]");
+        ledger.write(path, "[3]");
+        try (var files = Files.list(folder)) {
+            var results = files.toList();
+            var backups = results.stream().filter(item -> item.toString().endsWith(".bak")).toList();
+            check("ledger: one backup, no temp", results.size() == 2 && backups.size() == 1);
+            check("ledger: original preserved", backups.size() == 1 && "[damaged".equals(Files.readString(backups.get(0))));
+            check("ledger: continued updates", "[3]".equals(Files.readString(path)));
+        }
+    }
+
+    private static void reviewPicture(Path workspace) throws IOException {
+        var directory = Files.createDirectory(workspace.resolve("pending"));
+        var source = Files.writeString(directory.resolve("model.zip"), "model");
+        var image = new PreviewImage(1, 1, new byte[] {12, 30, 54, -1}, false);
+        check("review: no preview yet", ReviewPicture.load(source) == null);
+        check("review: reject oversized", !ReviewPicture.save(source, new byte[28 * 1024 + 1]));
+        var frame = ReviewPicture.pack(image);
+        var original = new PreviewImage(156, 270, new byte[156 * 270 * 4], false);
+        var full = ReviewPicture.pack(original);
+        var decoded = ReviewPicture.unpack(full);
+        check("review: keep original pixels", decoded != null && decoded.width() == 156 && decoded.height() == 270
+            && java.util.Arrays.equals(decoded.rgba(), original.rgba()));
+        new java.util.Random(19).nextBytes(original.rgba());
+        var reduced = ReviewPicture.pack(original);
+        check("review: cap incompressible data", reduced.length <= 28 * 1024
+            && java.util.Arrays.equals(original.attachment().rgba(), ReviewPicture.unpack(reduced).rgba()));
+        check("review: truncated compressed", ReviewPicture.unpack(java.util.Arrays.copyOf(full, full.length - 1)) == null);
+        check("review: extra compressed", ReviewPicture.unpack(java.util.Arrays.copyOf(full, full.length + 1)) == null);
+        full[1] = full[3] = 0;
+        full[2] = full[4] = 1;
+        check("review: decompressed size mismatch", ReviewPicture.unpack(full) == null);
+        check("review: add attachment", ReviewPicture.save(source, frame));
+        check("review: never overwrite", !ReviewPicture.save(source, frame));
+        var loaded = ReviewPicture.load(source);
+        check("review: image matches", loaded != null && java.util.Arrays.equals(image.rgba(), loaded.rgba()));
+        check("review: file unchanged", Files.readString(source).equals("model"));
+        Files.write(directory.resolve(".relay-preview.rgba"), new byte[] {1, 1, 1});
+        check("review: truncated", ReviewPicture.load(source) == null);
+        Files.write(directory.resolve(".relay-preview.rgba"), new byte[] {1, 1, 1, 2, 3, 4, 5});
+        check("review: extra bytes", ReviewPicture.load(source) == null);
+        Files.write(directory.resolve(".relay-preview.rgba"), new byte[] {-1, -1});
+        check("review: invalid dimensions", ReviewPicture.load(source) == null);
+        Files.delete(source);
+        ReviewPicture.afterApproval(directory);
+        check("review: clear picture on approval", !Files.exists(directory));
+        expectRejected("review: closed directory", () -> ReviewPicture.save(source, frame));
+        check("review: directory not recreated", !Files.exists(directory));
     }
 
     private static void deleteTree(Path root) {

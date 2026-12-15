@@ -2,26 +2,17 @@ package com.asu.ysmrelay.admin;
 
 import com.asu.ysmrelay.YsmRelay;
 import com.asu.ysmrelay.upload.RelayPaths;
+import com.asu.ysmrelay.upload.SourceStamp;
+import com.asu.ysmrelay.upload.UploadRegistry;
 import com.asu.ysmrelay.ysm.YsmBridge;
+import com.asu.ysmrelay.ysm.YsmAccess;
 import com.elfmcys.ysm.model.domain.Hash256;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.LinkOption;
 
-/**
- * 模型落在哪个目录根，决定了它对玩家是不是「需要授权才能选」。
- *
- * <p>YSM 的 {@code CatalogRecord} 把 {@code auth} 根一律标成 AUTHORIZED、其余标成 PUBLIC，而
- * {@code ServerModelSession.canSelect} 对 PUBLIC 模型直接放行、对 AUTHORIZED 模型要求
- * {@code grants.contains(modelId)}。所以「逐玩家控制」这件事不是靠加开关，而是靠文件放在哪。
- *
- * <p>本类只做两件事：判断模型现在在哪个根，以及在两个根之间搬文件（搬完必须 reload 才会被扫到）。
- *
- * <p>搬文件有一个已知限制：YSM 的 {@code ManagedContainer} 可能仍持有该文件的打开句柄，
- * Windows 上此时 {@code Files.move} 会失败。因此失败按「没搬成」如实上报，不做静默重试，
- * 也不假装成功。稳定做法是在上传时就选定根（{@code RelayConfig#targetAuthRoot()}），而不是事后搬。
- */
+/** 只操作目录快照指向的逻辑源文件。缓存、目录型模型、其他根和同名副本均由 YSM 管理。 */
 public final class ModelPlacement {
     /** 模型可能所处的目录根。UNKNOWN 表示不在 relay 认得的两个根里（例如 builtin 或另一个全局根）。 */
     public enum Root {
@@ -95,12 +86,31 @@ public final class ModelPlacement {
         var destination = targetRoot.resolve(relative);
 
         try {
+            if (!isModelSource(source, sourceRoot)) {
+                return new Result(false, from, target, source, "仅支持搬迁模型根内的普通文件");
+            }
+            YsmAccess.INSTANCE.checkDestination(destination, YsmBridge.identity(modelId).orElseThrow(),
+                target == Root.AUTH);
             Files.createDirectories(destination.getParent());
+            if (!destination.getParent().toRealPath().startsWith(targetRoot.toRealPath())) {
+                return new Result(false, from, target, source, "迁移目标超出模型根");
+            }
             if (Files.exists(destination)) {
                 return new Result(false, from, target, source,
                     "目标位置已被占用：" + destination + "（未覆盖）");
             }
-            Files.move(source, destination, StandardCopyOption.ATOMIC_MOVE);
+            var entry = UploadRegistry.get().find(modelId).orElse(null);
+            boolean bound = entry != null && entry.source() != null && entry.source().matches(source);
+            Files.move(source, destination);
+            if (bound) {
+                try {
+                    UploadRegistry.get().put(entry.withSource(SourceStamp.bind(destination, entry.source().sha256()),
+                        target == Root.AUTH && entry.grantPending()));
+                } catch (IOException | RuntimeException failure) {
+                    restore(destination, source, failure);
+                    throw failure;
+                }
+            }
         } catch (IOException failure) {
             YsmRelay.LOGGER.warn("[ysm-relay] 迁移模型文件失败 {} -> {}", source, destination, failure);
             return new Result(false, from, target, source,
@@ -115,124 +125,75 @@ public final class ModelPlacement {
     /** 一次删除的结果。 */
     public record DeleteResult(boolean deleted, Path file, String message) {}
 
-    /**
-     * 从磁盘删掉模型的容器文件，然后重扫目录。
-     *
-     * <p>只删文件，不碰授权——授权回收由调用方（命令层）负责，因为删策略、写禁止名单、
-     * 撤销在线玩家 grant 是三个不同的动作，混进这里会让失败无法分辨。
-     */
+    public static DeleteResult deleteOwn(Hash256 modelId, java.util.UUID owner) {
+        var record = UploadRegistry.get().find(modelId).orElse(null);
+        if (record == null || !owner.toString().equalsIgnoreCase(record.uploaderId()) || record.source() == null) {
+            return new DeleteResult(false, null, "上传归属缺少文件凭据，请联系管理员核对");
+        }
+        return delete(modelId, record);
+    }
+
     public static DeleteResult delete(Hash256 modelId) {
         return delete(modelId, null);
     }
 
-    /**
-     * 删掉一个模型：既清源文件，也清 YSM 的转换缓存。
-     *
-     * <p>为什么两处都要删：YSM 导入 custom 里的源文件后，会把编译产物放进
-     * {@code cache/converted/<源哈希>/objects/<modelId>/}，目录真正指向的是缓存里的容器。
-     * 只删源文件，模型还在缓存里；只删缓存，下次重扫又会从源文件再导入一次。
-     *
-     * @param fileNameHint 台账里记的原始文件名，用来在 custom/auth 里找到对应源文件
-     */
-    public static DeleteResult delete(Hash256 modelId, String fileNameHint) {
+    private static DeleteResult delete(Hash256 modelId, UploadRegistry.Entry owner) {
         var file = YsmBridge.modelFile(modelId).orElse(null);
         if (file == null) {
-            return new DeleteResult(false, null,
-                "该模型没有文件支撑（内置或仅驻留内存），relay 不删它");
+            return new DeleteResult(false, null, "没有可删除的模型源文件");
         }
-        var absolute = file.toAbsolutePath().normalize();
-        var removed = 0;
-        var target = absolute;
-
-        if (rootOfFile(absolute) != Root.UNKNOWN) {
-            // 直放容器：文件就在模型根里
+        var root = rootOfFile(file);
+        try {
+            if (root == Root.UNKNOWN || !isModelSource(file, root == Root.AUTH
+                ? RelayPaths.authRoot() : RelayPaths.uploadRoot())) {
+                return new DeleteResult(false, file, "仅支持删除模型根内的普通源文件");
+            }
+            if (owner != null && !owner.source().at(file)) {
+                return new DeleteResult(false, file, "目录当前指向其他文件，请联系管理员核对");
+            }
+            // 隔离已选中的实际文件后校验，避免摘要计算期间原路径被其他文件替换。
+            var held = file.resolveSibling(".relay-delete-" + java.util.UUID.randomUUID() + ".tmp");
+            var registry = UploadRegistry.get();
+            var before = registry.find(modelId).orElse(null);
+            Files.move(file, held);
+            boolean removed = false;
             try {
-                Files.delete(absolute);
-                removed++;
-            } catch (IOException failure) {
-                YsmRelay.LOGGER.warn("[ysm-relay] 删除模型文件失败 {}", absolute, failure);
-                return new DeleteResult(false, absolute,
-                    "删除失败：" + failure.getMessage() + "（文件可能正被 YSM 占用；可先重启服务端再删）");
-            }
-        } else if (isConvertedCacheObject(absolute, modelId)) {
-            // 导入后的缓存对象：删整个 objects/<modelId>/ 目录
-            var objectDir = absolute.getParent();
-            try {
-                deleteTree(objectDir);
-                removed++;
-            } catch (IOException failure) {
-                YsmRelay.LOGGER.warn("[ysm-relay] 删除模型缓存失败 {}", objectDir, failure);
-                return new DeleteResult(false, objectDir,
-                    "删除缓存失败：" + failure.getMessage() + "（可能正被 YSM 占用；可先重启服务端再删）");
-            }
-            target = objectDir;
-        } else {
-            return new DeleteResult(false, absolute,
-                "模型文件既不在 custom/auth 根内，也不是 YSM 的转换缓存（" + absolute + "），拒绝删除");
-        }
-
-        // 源文件也要清掉，否则下一次重扫会把它重新导入回来。
-        removed += deleteSourcesByName(fileNameHint);
-
-        reloadQuietly("删除模型 " + shortId(modelId));
-        return new DeleteResult(true, target, "已删除（清理了 " + removed + " 个文件/目录）");
-    }
-
-    /** 路径是不是 {@code cache/converted/<x>/objects/<modelId>/...} 这种缓存对象。 */
-    private static boolean isConvertedCacheObject(Path file, Hash256 modelId) {
-        var parent = file.getParent();
-        if (parent == null || !parent.getFileName().toString().equalsIgnoreCase(modelId.toString())) {
-            return false;
-        }
-        var objects = parent.getParent();
-        if (objects == null || !"objects".equals(objects.getFileName().toString())) {
-            return false;
-        }
-        var path = file.toAbsolutePath().normalize().toString().replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
-        return path.contains("/cache/converted/");
-    }
-
-    /** 在 custom/auth 里按文件名找源文件并删除，返回删除数量。 */
-    private static int deleteSourcesByName(String fileNameHint) {
-        if (fileNameHint == null || fileNameHint.isBlank()) {
-            return 0;
-        }
-        var wanted = fileNameHint.toLowerCase(java.util.Locale.ROOT);
-        var deleted = 0;
-        for (var root : java.util.List.of(RelayPaths.uploadRoot(), RelayPaths.authRoot())) {
-            if (root == null || !Files.isDirectory(root)) {
-                continue;
-            }
-            try (var stream = Files.walk(root, 3)) {
-                for (var candidate : stream.filter(Files::isRegularFile).toList()) {
-                    var name = candidate.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
-                    if (!name.equals(wanted)) {
-                        continue;
-                    }
+                if (owner != null && (!owner.equals(before) || !owner.source().sha256().equals(SourceStamp.digest(held)))) {
+                    throw new IOException("模型源文件已变更，请联系管理员核对");
+                }
+                removed = registry.remove(modelId);
+                Files.delete(held);
+            } catch (IOException | RuntimeException failure) {
+                restore(held, file, failure);
+                if (removed && before != null) {
                     try {
-                        Files.delete(candidate);
-                        deleted++;
-                        YsmRelay.LOGGER.info("[ysm-relay] 已删除模型源文件 {}", candidate);
-                    } catch (IOException failure) {
-                        YsmRelay.LOGGER.warn("[ysm-relay] 删除源文件失败 {}", candidate, failure);
+                        registry.put(before);
+                    } catch (IOException rollback) {
+                        failure.addSuppressed(rollback);
                     }
                 }
-            } catch (IOException failure) {
-                YsmRelay.LOGGER.warn("[ysm-relay] 遍历模型根失败 {}", root, failure);
+                throw failure;
             }
+            return new DeleteResult(true, file, "已删除 " + file.getFileName());
+        } catch (IOException | RuntimeException failure) {
+            YsmRelay.LOGGER.warn("[ysm-relay] 删除源文件失败 {}", file, failure);
+            return new DeleteResult(false, file, "文件校验或台账更新失败，请联系管理员核对");
         }
-        return deleted;
     }
 
-    private static void deleteTree(Path directory) throws IOException {
-        if (!Files.exists(directory)) {
-            return;
+    private static void restore(Path held, Path original, Throwable failure) {
+        try {
+            Files.move(held, original);
+        } catch (IOException rollback) {
+            failure.addSuppressed(rollback);
+            YsmRelay.LOGGER.error("[ysm-relay] 还原失败，请手动核对 {} 和 {}", held, original, rollback);
         }
-        try (var stream = Files.walk(directory)) {
-            for (var item : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
-                Files.deleteIfExists(item);
-            }
-        }
+    }
+
+    static boolean isModelSource(Path file, Path root) throws IOException {
+        return Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+            && normalized(file).startsWith(normalized(root))
+            && file.toRealPath().startsWith(root.toRealPath());
     }
 
     /** 触发一次目录重扫；失败只记日志，不抛给命令调用方。 */

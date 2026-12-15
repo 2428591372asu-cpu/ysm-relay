@@ -311,8 +311,8 @@ public final class RelayConfig {
                 && (text.equals("review") || text.equals("auto") || text.equals("full")));
 
         LIST_MAX_ENTRIES = builder
-            .comment("How many rows the upload / pending list may return in one reply.",
-                "Hard byte budget applies anyway, so huge values cannot blow up the packet.")
+            .comment("Rows per page for relay lists. Search always covers all visible records.",
+                "The screen and network budget cap each page at 15. Higher legacy settings are accepted.")
             .defineInRange("listMaxEntries", 200, 8, 32767);
 
         AUTO_UPLOAD_SCAN_SECONDS = builder

@@ -29,8 +29,7 @@ import org.jetbrains.annotations.Nullable;
  * 服主制定的「模型 ↔ 玩家」授权矩阵。
  *
  * <p>YSM 自己只有白名单：{@code ServerModelSession.canSelect} 的判定是
- * {@code access == PUBLIC || grants.contains(modelId)}，而 {@code access} 只由模型落在哪个目录根决定
- * （{@code auth} 根 = AUTHORIZED，其余 = PUBLIC）。因此：
+ * {@code access == PUBLIC || grants.contains(modelId)}，实际 {@code access} 来自当前 YSM 目录。
  *
  * <ul>
  *   <li><b>只给某些玩家</b>：模型放 auth 根，只给这些人 {@code addModel}。</li>
@@ -48,12 +47,24 @@ import org.jetbrains.annotations.Nullable;
 public final class AuthAdmin {
     /** 一个模型对玩家的开放方式。 */
     public enum Mode {
-        /** 人人可用。模型应在 custom 根；本矩阵不强制任何 grant。 */
+        /** 人人可用。受限模型需要给所有人授权。 */
         PUBLIC,
         /** 只有名单上的玩家可用。模型必须在 auth 根。 */
         LISTED,
         /** 除名单上的玩家以外人人可用。模型必须在 auth 根。 */
-        EXCEPT
+        EXCEPT;
+
+        public boolean shouldGrant(boolean listed, boolean restricted) {
+            return restricted && switch (this) {
+                case PUBLIC -> true;
+                case LISTED -> listed;
+                case EXCEPT -> !listed;
+            };
+        }
+
+        public boolean includeFor(boolean grant) {
+            return this == EXCEPT ? !grant : grant;
+        }
     }
 
     /** 单个模型的策略快照。 */
@@ -212,6 +223,10 @@ public final class AuthAdmin {
         return Map.copyOf(rules);
     }
 
+    public synchronized boolean manages(Hash256 id) {
+        return rules.containsKey(id);
+    }
+
     /** 模型策略；未登记的模型视为 {@link Mode#PUBLIC}。 */
     public synchronized Rule ruleOf(Hash256 modelId) {
         return rules.getOrDefault(modelId, new Rule(Mode.PUBLIC, Set.of(), "", 0L));
@@ -290,24 +305,13 @@ public final class AuthAdmin {
                 }
                 var rule = entry.getValue();
                 var listed = rule.players().contains(player.getUUID());
-                switch (rule.mode()) {
-                    case PUBLIC -> {
-                        // 不需要 grant；见下方回收。
-                    }
-                    case LISTED -> {
-                        if (listed) {
-                            desired.add(modelId);
-                        }
-                    }
-                    case EXCEPT -> {
-                        if (!listed) {
-                            desired.add(modelId);
-                        }
-                    }
+                if (rule.mode().shouldGrant(listed, YsmBridge.restricted(modelId))) {
+                    desired.add(modelId);
                 }
             }
         }
         managed.retainAll(catalogIds);
+        com.asu.ysmrelay.upload.UploaderGrants.check(player);
 
         var installed = YsmBridge.grantsOf(player);
         var toAdd = new ArrayList<Hash256>();

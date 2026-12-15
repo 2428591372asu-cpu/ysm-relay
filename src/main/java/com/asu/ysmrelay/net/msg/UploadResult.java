@@ -103,8 +103,12 @@ public final class UploadResult {
     }
 
     public static void handle(UploadResult message, Supplier<NetworkEvent.Context> contextSupplier) {
-        contextSupplier.get();
+        var connection = contextSupplier.get().getNetworkManager();
         DistExecutor.unsafeRunWhenOn(Dist.CLIENT,
-            () -> () -> com.asu.ysmrelay.client.ClientUploads.handleResult(message));
+            () -> () -> {
+                if (com.asu.ysmrelay.client.ClientSettings.connected(connection)) {
+                    com.asu.ysmrelay.client.ClientUploads.handleResult(message);
+                }
+            });
     }
 }

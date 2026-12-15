@@ -1,5 +1,7 @@
 # YSM 3.0 源码级接入点调研
 
+> 版本说明。本页保留 2026 年 11 月针对哈希版 YSM 的调研记录。relay 1.6.3 同时适配了单模型根和 ModelId 版，当前接入方式见 [开发文档](DEVELOP.md)，权限配置见 [服主手册](ADMIN.md)。
+
 > 调研对象：`D:\Asu\works\DSHwork\YSM\ysm`（YSM 3.0-dev-forge+mc1.20.1）
 > 注：2026-11-04 项目整体搬进 `DSHwork\YSM\`，本文原写的 `D:\Asu\works\DSHwork\YesSteveModel` 现指向 `DSHwork\YSM\ysm`。
 > 目的：确认 ysm-relay 要引用哪些类、能不能编译、以及"客户端上传→服务端重扫→二次分发"需要补哪一段。

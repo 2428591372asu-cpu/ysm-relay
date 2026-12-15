@@ -39,13 +39,16 @@ public final class RelayConfigSync {
             RelayConfig.listMaxEntries(),
             RelayConfig.maxPendingPerPlayer(),
             "review".equals(RelayConfig.uploadMode()) ? 0
-                : "auto".equals(RelayConfig.uploadMode()) ? 1 : 2);
+                : "auto".equals(RelayConfig.uploadMode()) ? 1 : 2,
+            UploadService.canUpload(player));
     }
 
     /** 把快照发给单个玩家。 */
     public static void send(ServerPlayer player) {
         try {
-            RelayNetwork.toPlayer(player, snapshotFor(player));
+            if (RelayNetwork.isAvailable(player.connection.connection)) {
+                RelayNetwork.toPlayer(player, snapshotFor(player));
+            }
         } catch (RuntimeException ignored) {
             // 玩家正好断开，没有可做的
         }
@@ -108,7 +111,7 @@ public final class RelayConfigSync {
                     case "autoApproveMaxBytes" ->
                         parsed.put(key, clampLong(key, raw, 0L, 1L << 31));
                     case "maxModelBytes" ->
-                        parsed.put(key, clampLong(key, raw, 0L, 1L << 31));
+                        parsed.put(key, clampInt(key, raw, 0, Integer.MAX_VALUE));
                     case "listMaxEntries" ->
                         parsed.put(key, clampInt(key, raw, 8, 32767));
                     case "maxPendingPerPlayer" ->
@@ -136,7 +139,7 @@ public final class RelayConfigSync {
                 case "autoApproveMaxBytes" ->
                     RelayConfig.AUTO_APPROVE_MAX_BYTES.set((Long) entry.getValue());
                 case "maxModelBytes" ->
-                    RelayConfig.MAX_MODEL_BYTES.set(((Long) entry.getValue()).intValue());
+                    RelayConfig.MAX_MODEL_BYTES.set((Integer) entry.getValue());
                 case "listMaxEntries" ->
                     RelayConfig.LIST_MAX_ENTRIES.set((Integer) entry.getValue());
                 case "maxPendingPerPlayer" ->
@@ -148,13 +151,12 @@ public final class RelayConfigSync {
         var server = player.getServer();
         // 切到非审批档时，把队列里已有的条目按新规则处理掉。
         var newMode = RelayConfig.uploadMode();
-        if (!newMode.equals("review") && parsed.containsKey("uploadMode")) {
-            try {
-                var summary = com.asu.ysmrelay.upload.UploadService.instance().drainPending(newMode);
-                actionBar(player, summary);
-            } catch (RuntimeException failure) {
-                com.asu.ysmrelay.YsmRelay.LOGGER.warn("[ysm-relay] 处理待审队列失败", failure);
-            }
+        if (server != null && !newMode.equals("review") && parsed.containsKey("uploadMode")) {
+            com.asu.ysmrelay.upload.ReviewApprovals.drain(server, newMode, summary -> {
+                if (server.getPlayerList().getPlayer(player.getUUID()) == player) {
+                    actionBar(player, summary);
+                }
+            });
         }
         if (server != null) {
             broadcast(server);

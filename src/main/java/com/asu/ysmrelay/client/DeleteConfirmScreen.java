@@ -84,20 +84,11 @@ public final class DeleteConfirmScreen extends Screen {
         if (minecraft.getConnection() != null) {
             minecraft.getConnection().sendCommand(command);
         }
-        refreshParent();
         minecraft.setScreen(parent);
     }
 
     private void cancel() {
         Minecraft.getInstance().setScreen(parent);
-    }
-
-    private void refreshParent() {
-        if (mode == Mode.UNBLOCK) {
-            ClientLists.request(com.asu.ysmrelay.net.msg.DataRequest.KIND_BLOCKED);
-        } else {
-            ClientLists.request(com.asu.ysmrelay.net.msg.DataRequest.KIND_MANAGED);
-        }
     }
 
     @Override

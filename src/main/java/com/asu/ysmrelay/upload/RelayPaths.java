@@ -1,33 +1,20 @@
 package com.asu.ysmrelay.upload;
 
-import com.elfmcys.ysm.AssetPaths;
-import com.elfmcys.ysm.model.ModelRuntime;
-import com.elfmcys.ysm.model.catalog.source.ModelCatalogSources;
-
+import com.asu.ysmrelay.ysm.YsmAccess;
 import java.nio.file.Path;
 
-/**
- * relay 用到的 YSM 目录。
- *
- * <p>服务端的模型根不是 {@code <world>/ysm/}。它由 YSM 的 {@code AssetDirectoryProbe} 决定，
- * 可能是游戏目录下一个独立的全局 dataRoot（多实例共享）。自己拼路径的后果是：文件落进了
- * 客户端根本看不见的 {@code local:*} 根，上传"成功"但没人能选。
- *
- * <p>所以这里只调 YSM 自己的取值入口，不拼路径。合并回 {@code YsmBridge} 之前，这是本 mod
- * 接触 {@code com.elfmcys.*} 的第二处（第一处是 {@code YsmBridge}）。
- */
+/** 由当前 YSM 提供扫描根。暂存和待审均为根外的独立目录。 */
 public final class RelayPaths {
     private RelayPaths() {}
 
-    /** 上传默认落点，等价于服务端的 {@code global:custom} 根。 */
+    /** 由 YSM 决定使用全局还是本地的默认模型根。 */
     public static Path uploadRoot() {
-        return ModelCatalogSources.customPath();
+        return YsmAccess.INSTANCE.uploadRoot();
     }
 
-    /** 服务端的 {@code global:auth} 根（只有在开了"上传即私有"时才用）。 */
+    /** 双根版使用 auth 根，单根版使用模型根下的 relay-auth 目录。 */
     public static Path authRoot() {
-        var paths = ModelRuntime.paths();
-        return paths.global().map(AssetPaths.GlobalDirectories::authRoot).orElseGet(paths::authModelsRoot);
+        return YsmAccess.INSTANCE.authRoot();
     }
 
     /**

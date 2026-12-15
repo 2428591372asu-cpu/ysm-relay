@@ -1,11 +1,13 @@
 package com.asu.ysmrelay.upload;
 
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
-import com.elfmcys.ysm.format.parser.ModelParser;
+import com.asu.ysmrelay.ysm.YsmAccess;
+import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
+import com.elfmcys.ysm.model.catalog.RawModelImporter;
+import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
+import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.format.vfs.Directory;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
 import com.elfmcys.ysm.natives.NativeArchive;
 import com.elfmcys.ysm.natives.legacy.LegacyModelImporter;
 
@@ -71,39 +73,76 @@ public final class ModelIdentity {
      * @throws IOException 打不开、不是合法模型、或 native 不可用
      */
     public static Hash256 of(Path source) throws IOException {
+        return YsmAccess.key(inspect(source, false));
+    }
+
+    /** 旧包和原始压缩包也必须用收到的文件重新计算身份，不能按客户端声明入账。 */
+    static String inspect(Path source, boolean requirePreview) throws IOException {
+        var api = YsmAccess.INSTANCE;
         if (Files.isDirectory(source)) {
-            try (var vfs = new Directory(source)) {
-                return ModelParser.scanModelHash(vfs);
+            try (var directory = new Directory(source)) {
+                return api.scan(directory);
             }
         }
-        return switch (detect(source)) {
-            case CURRENT_CONTAINER -> currentContainerId(source);
-            case LEGACY_V3 -> legacyV3Id(source);
-            case RAW_OR_ARCHIVE -> {
-                try (var vfs = NativeArchive.open(source.toString())) {
-                    yield ModelParser.scanModelHash(vfs);
+        var format = detect(source);
+        if (format == Format.RAW_OR_ARCHIVE) {
+            try (var archive = NativeArchive.open(source.toString())) {
+                return api.scan(archive);
+            }
+        }
+        if (format == Format.LEGACY_V3) {
+            var temporary = Files.createTempDirectory("ysm-relay-legacy-check");
+            try {
+                return api.identity(new LegacyModelImporter().stage(source, temporary));
+            } finally {
+                deleteQuietly(temporary);
+            }
+        }
+        var content = api.open(source);
+        try {
+            if (requirePreview) {
+                DirectContainerAdmission.requireEmbeddedPreview(content);
+            }
+            return api.identity(content);
+        } finally {
+            content.representation().close();
+        }
+    }
+
+    /** 只借用直放文件。转换出的预览容器在独立临时目录中，绝不加入正式模型目录。 */
+    public static PreviewSource preview(Path source) throws IOException {
+        var format = detect(source);
+        if (format == Format.CURRENT_CONTAINER) {
+            return new PreviewSource(YsmAccess.INSTANCE.open(source), null);
+        }
+        var temporary = Files.createTempDirectory("ysm-relay-preview");
+        try {
+            Path staged;
+            if (format == Format.LEGACY_V3) {
+                staged = new LegacyModelImporter().stage(source, temporary).stagedContainer();
+            } else {
+                var importer = new RawModelImporter(DefaultAnimationFilter.keepAll());
+                try (var captured = importer.capture(source)) {
+                    staged = importer.convert(captured, temporary).stagedContainer();
                 }
             }
-        };
-    }
-
-    private static Hash256 currentContainerId(Path source) throws IOException {
-        var container = ManagedContainer.openDirect(source, CatalogLocation.DEFAULT);
-        try {
-            return container.modelId();
-        } finally {
-            container.representation().close();
+            return new PreviewSource(YsmAccess.INSTANCE.open(staged), temporary);
+        } catch (IOException | RuntimeException | Error failure) {
+            deleteQuietly(temporary);
+            throw failure;
         }
     }
 
-    /** V3 加密容器：转成当前容器后取标识，临时目录用完即删。 */
-    private static Hash256 legacyV3Id(Path source) throws IOException {
-        var temporary = Files.createTempDirectory("ysm-relay-legacy-check");
-        try {
-            var compiled = new LegacyModelImporter().stage(source, temporary);
-            return compiled.modelHash();
-        } finally {
-            deleteQuietly(temporary);
+    public record PreviewSource(ModelContent content, Path temporary) implements AutoCloseable {
+        @Override
+        public void close() {
+            try {
+                content.representation().close();
+            } finally {
+                if (temporary != null) {
+                    deleteQuietly(temporary);
+                }
+            }
         }
     }
 

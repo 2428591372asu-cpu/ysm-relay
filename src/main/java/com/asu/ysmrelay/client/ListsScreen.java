@@ -1,208 +1,430 @@
 package com.asu.ysmrelay.client;
 
 import com.asu.ysmrelay.net.msg.DataReply;
+import com.asu.ysmrelay.net.msg.DataReply.Entry;
 import com.asu.ysmrelay.net.msg.DataRequest;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
+import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import org.jetbrains.annotations.Nullable;
+import org.lwjgl.glfw.GLFW;
 
-/**
- * 两张列表面的共同实现：我的上传、待审队列。
- *
- * <p>带搜索框与分页：搜索按文件名和模型哈希前缀匹配，分页固定每页 8 行。
- * 动作统一走命令，服务端在命令里做权限复核。
- */
-public final class ListsScreen extends Screen {
-    private static final int ROW_HEIGHT = 24;
-    private static final int PAGE_SIZE = 8;
-
-    @Nullable
-    private static ListsScreen current;
-
-    @Nullable
+/** 一份列表、一条当前记录。右栏的预览和所有操作始终绑定同一条记录。 */
+public class ListsScreen extends PreviewListScreen {
+    private static final int ROW = 28;
+    private static final int TOP = 58;
     private final Screen parent;
-    private final int kind;
-    private final List<AbstractWidget> rowWidgets = new ArrayList<>();
-
-    @Nullable
+    private final RecordSelection list = new RecordSelection();
+    private final List<Button> actions = new ArrayList<>();
     private EditBox search;
-    private int page;
+    private Button previous;
+    private Button next;
+    private Button refresh;
+    private int refreshIn;
+    private int cooldown;
+    private int left;
+    private int split;
+    private int actionLeft;
+    private int actionCount;
+    private boolean loaded;
+    private boolean refreshing;
+    private boolean timedOut;
+    private Object managedSnapshot;
+    protected int kind;
+    protected int right;
 
     public ListsScreen(@Nullable Screen parent, int kind) {
-        super(Component.translatable(kind == DataRequest.KIND_MINE
-            ? "screen.ysm_relay.list.mine_title"
-            : kind == DataRequest.KIND_MY_PENDING
-                ? "screen.ysm_relay.list.my_pending_title"
-                : "screen.ysm_relay.list.pending_title"));
+        super(text(switch (kind) {
+            case DataRequest.KIND_MINE -> "list.mine_title";
+            case DataRequest.KIND_MY_PENDING -> "list.my_pending_title";
+            case DataRequest.KIND_PENDING -> "list.pending_title";
+            case DataRequest.KIND_MANAGED, DataRequest.KIND_BLOCKED -> "manage.title";
+            default -> throw new IllegalArgumentException("Unknown list " + kind);
+        }));
         this.parent = parent;
         this.kind = kind;
     }
 
-    static void onData() {
-        var screen = current;
-        if (screen != null) {
-            screen.rebuildRows();
+    private long requestId;
+    private int page;
+    private int pages = 1;
+    private int total;
+    private int rows;
+    private int debounce;
+    private boolean selectLast;
+    private boolean refreshAgain;
+
+    private void adjustRows() {
+        int cap = ClientSettings.current().map(snapshot -> snapshot.listMaxEntries).orElse(DataReply.PAGE_LIMIT);
+        int nextRows = Math.max(1, Math.min(Math.min(cap, DataReply.PAGE_LIMIT), (height - TOP - 32) / ROW));
+        if (loaded && rows > 0 && nextRows != rows && list.current() != null) {
+            page = list.resizedPage(page, rows, nextRows);
         }
+        rows = nextRows;
+        list.rows(rows);
+    }
+
+    void received(DataReply message) {
+        if (kind != message.kind) return;
+        if (message.id == 0) {
+            if (debounce == 0) {
+                // 翻页或搜索已发出时，先接收该页，随后合并刷新，避免被通知拉回旧页。
+                if (refreshing) refreshAgain = true;
+                else if (refreshIn == 0 || refreshIn > 3) refreshIn = 3;
+                cooldown = 20;
+                sync();
+            }
+            return;
+        }
+        if (message.id != requestId || !refreshing || debounce > 0) return;
+        requestId = 0;
+        var old = list.current();
+        boolean moved = page != message.page;
+        page = message.page;
+        pages = message.pages();
+        rows = message.rows;
+        list.rows(rows);
+        total = message.total;
+        list.replace(message.entries);
+        if (moved && (old == null || !old.equals(list.current()))) list.select(selectLast ? list.size() - 1 : 0);
+        selectLast = false;
+        loaded = true;
+        timedOut = false;
+        if (old != null && old.equals(list.current()) && needsPreviewRefresh()) {
+            refreshPreview();
+        }
+        refreshing = false;
+        refresh.active = true;
+        refreshIn = refreshAgain ? 3 : 0;
+        refreshAgain = false;
+        if (cooldown > 0) {
+            cooldown = 6;
+        }
+        sync();
     }
 
     @Override
     protected void init() {
-        current = this;
-        search = new EditBox(font, width / 2 - 210, 48, 280, 20,
-            Component.translatable("screen.ysm_relay.list.search"));
-        search.setResponder(text -> rebuildRows());
-        addRenderableWidget(search);
-        addRenderableWidget(Button
-            .builder(Component.translatable("screen.ysm_relay.settings.refresh"), button -> ClientLists.request(kind))
-            .bounds(width / 2 + 76, 48, 70, 20).build());
-        addRenderableWidget(Button
-            .builder(Component.translatable("screen.ysm_relay.upload.back"), button -> onClose())
-            .bounds(width / 2 + 150, 48, 60, 20).build());
+        String query = search == null ? "" : search.getValue();
+        left = Math.max(8, (width - 680) / 2);
+        right = width - left;
+        split = blocked() ? right : left + (right - left) * 46 / 100;
+        adjustRows();
+        actions.clear();
+        managedSnapshot = kind == DataRequest.KIND_MANAGED ? catalogSnapshot() : null;
+        addHeader();
+        button("upload.back", right - 50, 6, 50, this::onClose);
+        refresh = button("settings.refresh", right - 106, 6, 52, this::request);
+        var hint = text("list.search");
+        search = addRenderableWidget(new EditBox(font, left + 2, 33, split - left - 4, 18, hint));
+        search.setMaxLength(DataRequest.MAX_QUERY);
+        search.setHint(hint);
+        search.setValue(query);
+        search.setResponder(value -> {
+            page = total = 0;
+            pages = 1;
+            list.search(value);
+            requestId = 0;
+            refreshIn = 0;
+            loaded = timedOut = false;
+            refreshing = true;
+            refresh.active = false;
+            debounce = 4;
+            sync();
+        });
 
-        addRenderableWidget(Button
-            .builder(Component.literal("<"), button -> {
-                if (page > 0) {
-                    page--;
-                    rebuildRows();
-                }
-            })
-            .bounds(width / 2 + 56, height - 32, 30, 20).build());
-        addRenderableWidget(Button
-            .builder(Component.literal(">"), button -> {
-                if ((page + 1) * PAGE_SIZE < filtered().size()) {
-                    page++;
-                    rebuildRows();
-                }
-            })
-            .bounds(width / 2 + 90, height - 32, 30, 20).build());
-
-        ClientLists.request(kind);
-        rebuildRows();
+        previous = button("<", left, height - 26, 22, () -> turn(-1));
+        next = button(">", split - 22, height - 26, 22, () -> turn(1));
+        if (!blocked()) {
+            previewArea(split + 5, 29, right - split - 5, height - 32, null);
+        }
+        actionLeft = blocked() ? right - 106 : split + 5;
+        actionCount = kind == DataRequest.KIND_MANAGED || kind == DataRequest.KIND_PENDING ? 2 : 1;
+        if (blocked()) {
+            next.setX(actionLeft - 26);
+        }
+        addActions();
+        sync();
+        request();
     }
 
-    private List<DataReply.Entry> filtered() {
-        var all = kind == DataRequest.KIND_MINE ? ClientLists.mine()
-            : kind == DataRequest.KIND_MY_PENDING ? ClientLists.myPending() : ClientLists.pending();
-        var query = search == null ? "" : search.getValue().trim().toLowerCase(Locale.ROOT);
-        if (query.isEmpty()) {
-            return all;
+    private void request() {
+        request(page, false);
+    }
+
+    private void request(int target, boolean last) {
+        if (permitted()) {
+            debounce = 0;
+            selectLast = last;
+            refreshAgain = false;
+            refreshing = true;
+            timedOut = false;
+            refresh.active = false;
+            refreshIn = 100;
+            requestId = ClientLists.nextId();
+            sync();
+            ClientLists.request(kind, requestId, target, rows, search.getValue());
         }
-        var result = new ArrayList<DataReply.Entry>();
-        for (var entry : all) {
-            if (entry.fileName().toLowerCase(Locale.ROOT).contains(query)
-                || entry.modelId().toLowerCase(Locale.ROOT).startsWith(query)) {
-                result.add(entry);
+    }
+
+    protected void addHeader() {}
+
+    protected final void switchTo(int target) {
+        preview(null);
+        list.replace(List.of());
+        list.search("");
+        page = total = debounce = 0;
+        pages = 1;
+        requestId = 0;
+        loaded = false;
+        cooldown = 0;
+        search = null;
+        kind = target;
+        rebuildWidgets();
+    }
+
+    private boolean blocked() {
+        return kind == DataRequest.KIND_BLOCKED;
+    }
+
+    private static Object catalogSnapshot() {
+        try {
+            return YsmCatalog.INSTANCE.snapshot();
+        } catch (RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    private boolean review() {
+        return kind == DataRequest.KIND_PENDING || kind == DataRequest.KIND_MY_PENDING;
+    }
+
+    @Override
+    protected boolean permitted() {
+        return ClientSettings.canViewList(kind);
+    }
+
+    private void sync() {
+        previous.active = !refreshing && page > 0;
+        next.active = !refreshing && page + 1 < pages;
+        var entry = list.current();
+        if (entry == null || blocked()) {
+            preview(null);
+        } else {
+            String details = review() ? "#" + entry.extra() + "  ·  " + RelayUi.size(entry.size()) : detail(entry);
+            preview(new Target(entry.modelId(), entry.fileName(), details, review() ? entry.extra() : "", null));
+        }
+        for (var action : actions) {
+            action.visible = entry != null;
+            action.active = entry != null && cooldown == 0 && !refreshing && !timedOut;
+        }
+    }
+
+    protected final void action(String key, Consumer<Entry> callback) {
+        int w = (right - actionLeft - 4 * (actionCount - 1)) / actionCount;
+        int x = actionLeft + actions.size() * (w + 4);
+        actions.add(button(key, x, height - 26, actions.size() == actionCount - 1 ? right - x : w, () -> {
+            var entry = list.current();
+            if (entry != null && permitted() && cooldown == 0 && !refreshing && !timedOut) {
+                callback.accept(entry);
             }
-        }
-        return result;
+        }));
     }
 
-    /** 执行完命令后隔几 tick 重新拉一次列表，避免界面停留在旧数据。 */
-    private int refreshIn;
+    protected void addActions() {
+        switch (kind) {
+            case DataRequest.KIND_MINE -> action("list.delete", entry -> minecraft.setScreen(
+                new ConfirmScreen(confirmed -> {
+                    if (confirmed && permitted()) {
+                        command("relayme delete " + entry.modelId() + " confirm");
+                    }
+                    minecraft.setScreen(this);
+                }, text("manage.confirm_title"), text("manage.confirm_body", entry.fileName()))));
+            case DataRequest.KIND_MY_PENDING -> action("list.cancel", entry -> command("relayme cancel " + entry.extra()));
+            case DataRequest.KIND_PENDING -> {
+                action("list.approve", entry -> command("ysmrelay approve " + entry.extra()));
+                action("list.reject", entry -> command("ysmrelay reject " + entry.extra()));
+            }
+            default -> throw new IllegalStateException("Unsupported list " + kind);
+        }
+    }
+
+    protected final void command(String message) {
+        if (minecraft.getConnection() != null && permitted()) {
+            minecraft.getConnection().sendCommand(message);
+            setFocused(null);
+            cooldown = 100;
+            refreshIn = 8;
+            sync();
+        }
+    }
 
     @Override
     public void tick() {
         super.tick();
-        if (refreshIn > 0 && --refreshIn == 0) {
-            ClientLists.request(kind);
+        if (minecraft.screen != this) {
+            return;
         }
-    }
-
-    private void rebuildRows() {
-        for (var widget : rowWidgets) {
-            removeWidget(widget);
-        }
-        rowWidgets.clear();
-        var entries = filtered();
-        var maxPage = Math.max(1, (entries.size() + PAGE_SIZE - 1) / PAGE_SIZE);
-        if (page >= maxPage) {
-            page = maxPage - 1;
-        }
-        var start = page * PAGE_SIZE;
-        for (var index = start; index < Math.min(entries.size(), start + PAGE_SIZE); index++) {
-            var entry = entries.get(index);
-            var row = 78 + (index - start) * ROW_HEIGHT;
-            var label = Component.literal(shortName(entry.fileName()) + "  " + miB(entry.size())
-                + "  " + entry.modelId().substring(0, 8));
-            var info = addRenderableWidget(Button.builder(label, button -> {
-            }).bounds(width / 2 - 210, row, 260, 20).build());
-            info.active = false;
-            rowWidgets.add(info);
-
-            if (kind == DataRequest.KIND_MINE) {
-                var delete = addRenderableWidget(Button
-                    .builder(Component.translatable("screen.ysm_relay.list.delete"), button ->
-                        command("relayme delete " + entry.modelId() + " confirm"))
-                    .bounds(width / 2 + 56, row, 70, 20).build());
-                rowWidgets.add(delete);
-            } else if (kind == DataRequest.KIND_MY_PENDING) {
-                var cancel = addRenderableWidget(Button
-                    .builder(Component.translatable("screen.ysm_relay.list.cancel"), button ->
-                        command("relayme cancel " + entry.extra()))
-                    .bounds(width / 2 + 56, row, 70, 20).build());
-                rowWidgets.add(cancel);
-            } else {
-                var approve = addRenderableWidget(Button
-                    .builder(Component.translatable("screen.ysm_relay.list.approve"), button ->
-                        command("ysmrelay approve " + entry.extra()))
-                    .bounds(width / 2 + 56, row, 70, 20).build());
-                rowWidgets.add(approve);
-                var reject = addRenderableWidget(Button
-                    .builder(Component.translatable("screen.ysm_relay.list.reject"), button ->
-                        command("ysmrelay reject " + entry.extra()))
-                    .bounds(width / 2 + 130, row, 70, 20).build());
-                rowWidgets.add(reject);
+        search.tick();
+        if (debounce > 0 && --debounce == 0) request();
+        // 首次进管理页时服务端可能还在重扫上一条批准的模型，等 YSM 发布新目录后再取一次。
+        if (kind == DataRequest.KIND_MANAGED && !refreshing && refreshIn == 0 && cooldown == 0) {
+            var snapshot = catalogSnapshot();
+            if (snapshot != managedSnapshot) {
+                managedSnapshot = snapshot;
+                refreshIn = 8;
             }
         }
-    }
-
-    private void command(String text) {
-        // 命令是异步执行的，等服务端处理完再拉列表。
-        refreshIn = 15;
-        sendCommand(text);
-    }
-
-    private static void sendCommand(String text) {
-        var player = Minecraft.getInstance().player;
-        if (player != null && player.connection != null) {
-            player.connection.sendCommand(text);
+        if (refreshIn > 0 && --refreshIn == 0) {
+            if (refreshing && !refreshAgain) {
+                refreshing = false;
+                requestId = 0;
+                timedOut = true;
+                refresh.active = true;
+                sync();
+            } else {
+                request();
+            }
+        }
+        if (cooldown > 0 && --cooldown == 0) {
+            sync();
         }
     }
 
-    private static String shortName(String name) {
-        return name.length() <= 24 ? name : name.substring(0, 21) + "...";
-    }
-
-    private static String miB(long bytes) {
-        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+    private void turn(int step) {
+        if (!refreshing && page + step >= 0 && page + step < pages) {
+            request(page + step, false);
+        }
     }
 
     @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        renderBackground(graphics);
-        graphics.drawCenteredString(font, title, width / 2, 26, 0xFFFFFF);
-        var entries = filtered();
-        if (entries.isEmpty()) {
-            graphics.drawCenteredString(font, Component.translatable("screen.ysm_relay.list.empty"),
-                width / 2, height / 2 - 20, 0xA0A0A0);
+    public boolean mouseClicked(double x, double y, int button) {
+        if (button == 0 && x >= left && x < split && y >= TOP && y < TOP + list.visible().size() * ROW) {
+            setFocused(null);
+            if (list.select(list.start() + (int) (y - TOP) / ROW)) {
+                sync();
+            }
+            return true;
         }
-        var maxPage = Math.max(1, (entries.size() + PAGE_SIZE - 1) / PAGE_SIZE);
-        graphics.drawString(font, Component.literal((page + 1) + " / " + maxPage + "   (" + entries.size() + ")"),
-            width / 2 - 210, height - 26, 0xAAAAAA, false);
-        super.render(graphics, mouseX, mouseY, partialTick);
+        return super.mouseClicked(x, y, button);
+    }
+
+    @Override
+    public boolean mouseScrolled(double x, double y, double delta) {
+        if (delta != 0 && x >= left && x < split && y >= TOP && y < height - 30) {
+            turn(delta > 0 ? -1 : 1);
+            return true;
+        }
+        return super.mouseScrolled(x, y, delta);
+    }
+
+    @Override
+    public boolean keyPressed(int key, int code, int modifiers) {
+        if (search.isFocused()) {
+            if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
+                setFocused(null);
+                return true;
+            }
+        } else if (key == GLFW.GLFW_KEY_UP || key == GLFW.GLFW_KEY_DOWN) {
+            setFocused(null);
+            int step = key == GLFW.GLFW_KEY_UP ? -1 : 1;
+            if (list.move(step)) {
+                sync();
+            } else if (!refreshing && page + step >= 0 && page + step < pages) {
+                request(page + step, step < 0);
+            }
+            return true;
+        } else if (key == GLFW.GLFW_KEY_LEFT || key == GLFW.GLFW_KEY_RIGHT) {
+            setFocused(null);
+            turn(key == GLFW.GLFW_KEY_LEFT ? -1 : 1);
+            return true;
+        }
+        return super.keyPressed(key, code, modifiers);
+    }
+
+    private String detail(Entry entry) {
+        if (review()) {
+            return RelayUi.size(entry.size()) + "  ·  #" + entry.extra();
+        }
+        String by = "";
+        if (kind == DataRequest.KIND_MANAGED || blocked()) {
+            if (!entry.extra().isBlank()) {
+                by = entry.extra() + "  ·  ";
+            } else if (kind == DataRequest.KIND_MANAGED) {
+                by = text("manage.local").getString() + "  ·  ";
+            }
+        }
+        return by + (blocked() ? "" : RelayUi.size(entry.size()) + "  ·  ") + RelayUi.shortKey(entry.modelId());
+    }
+
+    @Override
+    public void render(GuiGraphics g, int mx, int my, float partialTick) {
+        renderBackground(g);
+        g.fill(left, 3, right, 27, 0xEE121A20);
+        int headerRoom = right - left - (this instanceof ModelManagerScreen ? 239 : 116);
+        var label = RelayUi.trim(font, title.getString(), headerRoom);
+        g.drawString(font, label, left + 4, 11, TEXT);
+        int countX = left + 12 + font.width(label);
+        var count = "·  " + total;
+        if (countX + font.width(count) < left + headerRoom) {
+            g.drawString(font, count, countX, 11, ACCENT);
+        }
+        g.fill(left, 29, split, height - 32, 0xEE18232B);
+        int footerEnd = blocked() ? actionLeft - 4 : split;
+        g.drawCenteredString(font, (page + 1) + " / " + pages, (left + footerEnd) / 2, height - 21, TEXT);
+        Entry hovered = null;
+        int y = TOP;
+        for (var entry : list.visible()) {
+            boolean current = entry == list.current();
+            boolean hover = mx >= left && mx < split && my >= y && my < y + ROW;
+            if (hover) {
+                hovered = entry;
+            }
+            if (current || hover) {
+                g.fill(left + 1, y, split - 1, y + ROW - 1, current ? 0xFF24473F : 0xFF313F48);
+            }
+            if (current) {
+                g.fill(left + 1, y, left + 3, y + ROW - 1, ACCENT);
+            }
+            int room = split - left - 21;
+            g.drawString(font, RelayUi.trim(font, entry.fileName(), room), left + 7, y + 4, current ? ACCENT : TEXT);
+            g.drawString(font, RelayUi.trim(font, detail(entry), room), left + 7, y + 16, MUTED, false);
+            if (!blocked()) {
+                g.drawString(font, ">", split - 11, y + 9, current ? ACCENT : MUTED, false);
+            }
+            y += ROW;
+        }
+        if (list.size() == 0) {
+            var message = timedOut ? "list.timeout" : !loaded && refreshing ? "list.loading" : !search.getValue().isBlank()
+                ? "preview.empty" : blocked() ? "manage.blocked_empty" : "list.empty";
+            g.drawCenteredString(font, text(message), (left + split) / 2, (height + TOP - 42) / 2, MUTED);
+            if (!blocked()) {
+                g.fill(split + 5, 29, right, height - 32, 0xDE121A20);
+                g.drawCenteredString(font, text("preview.none"), (split + 5 + right) / 2, (height - 12) / 2, MUTED);
+            }
+        }
+        super.render(g, mx, my, partialTick);
+        if (hovered != null && font.width(hovered.fileName()) > split - left - 21) {
+            var info = Component.literal(hovered.fileName() + "\n" + detail(hovered) + "\n" + hovered.modelId());
+            g.renderTooltip(font, font.split(info, Math.min(260, width - 42)), mx, my);
+        }
+    }
+
+    @Override
+    public void removed() {
+        managedSnapshot = null;
+        super.removed();
     }
 
     @Override
     public void onClose() {
-        current = null;
         ScreenNavigator.backTo(parent);
     }
 }

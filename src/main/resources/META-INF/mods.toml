@@ -22,7 +22,7 @@ version="${mod_version}"
 displayName="ysmrelay"
 displayTest="IGNORE_ALL_VERSION"
 description='''
-客户端上传模型，服务端二次分发。
+在上传、待审与模型管理列表中预览模型，支持服务端审批、模型分发与授权管理。
 '''
 
 [[dependencies.ysm_relay]]

@@ -29,12 +29,8 @@ public final class SettingsScreen extends Screen {
     private static final int HEADER_HEIGHT = 18;
     private static final int GAP = 4;
     private static final long MIB = 1024L * 1024L;
-    private static final int[] LIST_STEPS = {50, 100, 200, 400, 800, 1200, 1600, 2400,
-        3200, 4096, 6144, 8192, 12288, 16384, 24576, 32767};
     private static final String[] MODES = {"review", "auto", "full"};
 
-    @Nullable
-    private static SettingsScreen current;
     @Nullable
     private final Screen parent;
 
@@ -48,6 +44,8 @@ public final class SettingsScreen extends Screen {
     private int contentHeight;
     private int viewTop;
     private int viewBottom;
+    private Button refresh;
+    private Button back;
 
     private record Entry(AbstractWidget widget, int baseY, boolean editable) {
     }
@@ -61,15 +59,13 @@ public final class SettingsScreen extends Screen {
     }
 
     static void fromSnapshot() {
-        var screen = current;
-        if (screen != null && Minecraft.getInstance().screen == screen) {
+        if (Minecraft.getInstance().screen instanceof SettingsScreen screen) {
             screen.rebuildAll();
         }
     }
 
     @Override
     protected void init() {
-        current = this;
         viewTop = 40;
         viewBottom = height - 22;
         ClientSettings.request();
@@ -82,11 +78,11 @@ public final class SettingsScreen extends Screen {
         clearWidgets();
         entries.clear();
         headers.clear();
-        // 顶部角落两个常驻按钮：放在视口之外，既不会被 clearWidgets 抹掉，也不会被裁剪区裁掉。
-        addRenderableWidget(Button
+        // 常驻按钮参与事件分派，关闭内容裁剪后再绘制。
+        refresh = addWidget(Button
             .builder(Component.translatable("screen.ysm_relay.settings.refresh"), button -> ClientSettings.request())
             .bounds(8, 6, 80, 18).build());
-        addRenderableWidget(Button
+        back = addWidget(Button
             .builder(Component.translatable("screen.ysm_relay.upload.back"), button -> onClose())
             .bounds(width - 88, 6, 80, 18).build());
 
@@ -180,18 +176,13 @@ public final class SettingsScreen extends Screen {
         var host = snapshot.host;
         var enabled = switch (id) {
             case "upload", "mine" -> !host;
-            case "pending" -> snapshot.canApprove || snapshot.mayEdit("approveUploads");
+            case "pending" -> snapshot.canApprove;
             default -> true;
         };
         if (restricted && id.equals("mine")) {
             enabled = true;
         }
-        // 全自动模式下待审队列恒空，直接置灰避免误解。
-        // 只有「服主的待审队列」随模式置灰；「我的待审」必须一直可用——
-        // 自动同意模式下超上限的上传同样会进队列，玩家得能撤回。
-        if (id.equals("pending")) {
-            enabled = enabled && snapshot.uploadMode == 0;
-        }
+        // 自动模式中超限的上传和切换模式前的申请仍需处理。
         add(button, y, enabled);
         return y + ROW_HEIGHT;
     }
@@ -200,9 +191,7 @@ public final class SettingsScreen extends Screen {
         var button = Button.builder(Component.translatable("screen.ysm_relay.settings.auto_upload_dir"),
             clicked -> Minecraft.getInstance().setScreen(new AutoUploadFolderScreen(this)))
             .bounds(x, 0, width, 20).build();
-        // 三重条件：服务端允许 + 非主机 + 当前不是审批模式。
-        var enabled = snapshot.allowAutoUpload && !snapshot.host && snapshot.uploadMode != 0;
-        add(button, y, enabled);
+        add(button, y, snapshot.canAutoUpload());
         return y + ROW_HEIGHT;
     }
 
@@ -265,11 +254,10 @@ public final class SettingsScreen extends Screen {
     private int listSlider(ConfigSnapshot snapshot, int x, int width, int y) {
         add(new RelaySlider(x, 0, width, 20,
             Component.translatable("screen.ysm_relay.settings.list_cap").getString(),
-            0, LIST_STEPS.length - 1, 1, nearestListStep(snapshot.listMaxEntries),
-            snapshot.mayEdit("listMaxEntries"),
-            step -> String.valueOf(LIST_STEPS[Math.max(0, Math.min(LIST_STEPS.length - 1, step))]),
-            step -> send("listMaxEntries", String.valueOf(
-                LIST_STEPS[Math.max(0, Math.min(LIST_STEPS.length - 1, step))]))),
+            8, com.asu.ysmrelay.net.msg.DataReply.PAGE_LIMIT, 1,
+            Math.min(com.asu.ysmrelay.net.msg.DataReply.PAGE_LIMIT, snapshot.listMaxEntries),
+            snapshot.mayEdit("listMaxEntries"), value -> String.valueOf(value),
+            value -> send("listMaxEntries", String.valueOf(value))),
             y, true);
         return y + ROW_HEIGHT;
     }
@@ -284,16 +272,6 @@ public final class SettingsScreen extends Screen {
             value -> send("maxPendingPerPlayer", String.valueOf(value))),
             y, true);
         return y + ROW_HEIGHT;
-    }
-
-    private static int nearestListStep(int value) {
-        var best = 0;
-        for (var index = 0; index < LIST_STEPS.length; index++) {
-            if (Math.abs(LIST_STEPS[index] - value) < Math.abs(LIST_STEPS[best] - value)) {
-                best = index;
-            }
-        }
-        return best;
     }
 
     private void layout() {
@@ -322,7 +300,7 @@ public final class SettingsScreen extends Screen {
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         renderBackground(graphics);
-        graphics.drawCenteredString(font, title, width / 2, 18, 0xFFFFFF);
+        graphics.drawCenteredString(font, title, width / 2, 11, 0xFFFFFF);
         if (restricted) {
             graphics.drawCenteredString(font, Component.translatable("screen.ysm_relay.settings.restricted"),
                 width / 2, 30, 0xFF5555);
@@ -340,10 +318,12 @@ public final class SettingsScreen extends Screen {
         }
         super.render(graphics, mouseX, mouseY, partialTick);
         graphics.disableScissor();
+        refresh.render(graphics, mouseX, mouseY, partialTick);
+        back.render(graphics, mouseX, mouseY, partialTick);
 
         var viewport = viewBottom - viewTop;
         if (contentHeight > viewport) {
-            var barX = width / 2 + 158;
+            var barX = Math.min(width - 6, width / 2 + 158);
             graphics.fill(barX, viewTop, barX + 4, viewBottom, 0x40FFFFFF);
             var barHeight = Math.max(20, viewport * viewport / contentHeight);
             var barY = viewTop + (viewport - barHeight) * scroll / Math.max(1, contentHeight - viewport);
@@ -357,7 +337,7 @@ public final class SettingsScreen extends Screen {
             graphics.drawString(font,
                 Component.translatable("screen.ysm_relay.settings.level", snapshot.effectiveLevel,
                     Component.translatable(role)),
-                width / 2 - 150, height - 26, 0xAAAAAA, false);
+                width / 2 - 150, height - 16, 0xAAAAAA, false);
         }
     }
 
@@ -369,7 +349,6 @@ public final class SettingsScreen extends Screen {
 
     @Override
     public void onClose() {
-        current = null;
         ScreenNavigator.backTo(parent);
     }
 }

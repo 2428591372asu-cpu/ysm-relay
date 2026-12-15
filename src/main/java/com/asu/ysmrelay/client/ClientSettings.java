@@ -3,6 +3,7 @@ package com.asu.ysmrelay.client;
 import com.asu.ysmrelay.net.RelayNetwork;
 import com.asu.ysmrelay.net.msg.ConfigRequest;
 import com.asu.ysmrelay.net.msg.ConfigSnapshot;
+import com.asu.ysmrelay.net.msg.DataRequest;
 import java.util.Optional;
 
 /**
@@ -13,10 +14,6 @@ import java.util.Optional;
  */
 public final class ClientSettings {
     private static volatile ConfigSnapshot snapshot;
-    /** 进服后等多久还没收到快照，就认定服务端没装 relay。 */
-    private static final int MISSING_TIMEOUT_TICKS = 100;
-    private static volatile boolean relayMissing;
-    private static volatile int ticksWithoutSnapshot;
 
     private ClientSettings() {}
 
@@ -24,31 +21,40 @@ public final class ClientSettings {
         return Optional.ofNullable(snapshot);
     }
 
+    public static boolean connected(net.minecraft.network.Connection connection) {
+        var listener = net.minecraft.client.Minecraft.getInstance().getConnection();
+        return listener != null && listener.getConnection() == connection && connection.isConnected();
+    }
+
     public static void accept(ConfigSnapshot value) {
         snapshot = value;
-        relayMissing = false;
-        ticksWithoutSnapshot = 0;
         com.asu.ysmrelay.client.SettingsScreen.fromSnapshot();
     }
 
     /** 断开连接时清空，避免把上一个服的配置带到下一个服。 */
     public static void clear() {
         snapshot = null;
-        relayMissing = false;
-        ticksWithoutSnapshot = 0;
     }
 
-    /**
-     * 这个服务器到底装没装 relay。
-     *
-     * <p>不再用「超时没回应就算没装」——服务器卡一下会永久误判。改成问 Forge 的通道表：
-     * 服务端在登录时把注册过的通道下发给客户端，{@code isRemotePresent} 直接读这份表。
-     * 没有本通道 = 确定没装；有通道但没回配置 = 只是卡，不该拦人。
-     */
     /** 服务端已把当前玩家设为 0 级（禁用 relay 功能）。 */
     public static boolean disabledByServer() {
         var current = snapshot;
         return current != null && current.effectiveLevel <= 0;
+    }
+
+    static boolean canViewList(int kind) {
+        if (kind == DataRequest.KIND_MINE) {
+            return true;
+        }
+        var current = snapshot;
+        if (current == null || current.effectiveLevel <= 0) {
+            return false;
+        }
+        return switch (kind) {
+            case DataRequest.KIND_PENDING -> current.canApprove;
+            case DataRequest.KIND_MANAGED, DataRequest.KIND_BLOCKED -> current.canManage;
+            default -> kind == DataRequest.KIND_MY_PENDING;
+        };
     }
 
     public static boolean isRelayMissing() {
@@ -74,6 +80,8 @@ public final class ClientSettings {
 
     /** 打开设置页时主动问一次，服务端会回一份快照。 */
     public static void request() {
-        RelayNetwork.toServer(new ConfigRequest());
+        if (net.minecraft.client.Minecraft.getInstance().getConnection() != null && !isRelayMissing()) {
+            RelayNetwork.toServer(new ConfigRequest());
+        }
     }
 }

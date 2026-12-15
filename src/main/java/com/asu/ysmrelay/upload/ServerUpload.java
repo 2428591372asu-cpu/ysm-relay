@@ -25,6 +25,8 @@ final class ServerUpload implements AutoCloseable {
     final String originalName;
     final Path stagingFile;
     final long expectedSize;
+    final long requestId;
+    final boolean automatic;
 
     private OutputStream out;
     private long received;
@@ -33,6 +35,13 @@ final class ServerUpload implements AutoCloseable {
 
     ServerUpload(UUID playerId, long transferId, byte[] declaredModelId, String originalName, Path stagingFile,
         long expectedSize) {
+        this(playerId, transferId, declaredModelId, originalName, stagingFile, expectedSize, 0, false);
+    }
+
+    ServerUpload(UUID playerId, long transferId, byte[] declaredModelId, String originalName, Path stagingFile,
+        long expectedSize, long requestId, boolean automatic) {
+        this.requestId = requestId;
+        this.automatic = automatic;
         this.playerId = playerId;
         this.transferId = transferId;
         this.declaredModelId = declaredModelId;

@@ -31,6 +31,7 @@ public final class ProbeReply {
     /** 可以传，按给出的 transferId / chunkSize / 速率开始切片。不占终态值域。 */
     public static final int ALLOWED = -1;
 
+    public final long requestId;
     public final int status;
     public final long transferId;
     public final int chunkSize;
@@ -44,6 +45,16 @@ public final class ProbeReply {
     public final String message;
 
     public ProbeReply(int status, long transferId, int chunkSize, int rateLimitBytesPerSecond, String message) {
+        this(0, status, transferId, chunkSize, rateLimitBytesPerSecond, message);
+    }
+
+    public ProbeReply forRequest(long id) {
+        return new ProbeReply(id, status, transferId, chunkSize, rateLimitBytesPerSecond, message);
+    }
+
+    private ProbeReply(long requestId, int status, long transferId, int chunkSize, int rateLimitBytesPerSecond,
+            String message) {
+        this.requestId = requestId;
         this.status = status;
         this.transferId = transferId;
         this.chunkSize = chunkSize;
@@ -74,6 +85,7 @@ public final class ProbeReply {
 
     public static void encode(ProbeReply message, FriendlyByteBuf buffer) {
         // 定长字段在前、变长字段在后 —— 以后再加字段只能插在 message 之前。
+        buffer.writeVarLong(message.requestId);
         buffer.writeVarInt(message.status);
         buffer.writeVarLong(message.transferId);
         buffer.writeVarInt(message.chunkSize);
@@ -82,17 +94,22 @@ public final class ProbeReply {
     }
 
     public static ProbeReply decode(FriendlyByteBuf buffer) {
+        long requestId = buffer.readVarLong();
         var status = buffer.readVarInt();
         var transferId = buffer.readVarLong();
         var chunkSize = buffer.readVarInt();
         var rate = buffer.readVarInt();
         var text = buffer.readUtf(512);
-        return new ProbeReply(status, transferId, chunkSize, rate, text);
+        return new ProbeReply(requestId, status, transferId, chunkSize, rate, text);
     }
 
     public static void handle(ProbeReply message, Supplier<NetworkEvent.Context> contextSupplier) {
-        contextSupplier.get();
+        var connection = contextSupplier.get().getNetworkManager();
         DistExecutor.unsafeRunWhenOn(Dist.CLIENT,
-            () -> () -> com.asu.ysmrelay.client.ClientUploads.handleProbeReply(message));
+            () -> () -> {
+                if (com.asu.ysmrelay.client.ClientSettings.connected(connection)) {
+                    com.asu.ysmrelay.client.ClientUploads.handleProbeReply(message);
+                }
+            });
     }
 }

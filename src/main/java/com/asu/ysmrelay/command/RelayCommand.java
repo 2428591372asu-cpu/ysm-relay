@@ -4,6 +4,7 @@ import com.asu.ysmrelay.YsmRelay;
 import com.asu.ysmrelay.admin.AuthAdmin;
 import com.asu.ysmrelay.admin.ModelPlacement;
 import com.asu.ysmrelay.config.RelayConfig;
+import com.asu.ysmrelay.config.RelayConfigSync;
 import com.asu.ysmrelay.config.RelayPermissions;
 import com.asu.ysmrelay.upload.UploadRegistry;
 import com.asu.ysmrelay.ysm.YsmBridge;
@@ -154,7 +155,7 @@ public final class RelayCommand {
         next.add(uuid + ":" + level);
         RelayConfig.setLevelGrants(next);
         // 立刻把新等级推给目标，避免客户端要等重连才更新入口判断。
-        com.asu.ysmrelay.config.RelayConfigSync.send(target);
+        RelayConfigSync.send(target);
         context.getSource().sendSuccess(() -> Component.literal(
             "[ysm-relay] 已授予 " + target.getGameProfile().getName() + " 等级 " + level), true);
         return Command.SINGLE_SUCCESS;
@@ -173,18 +174,18 @@ public final class RelayCommand {
             return 0;
         }
         RelayConfig.setLevelGrants(next);
-        // 撤销后同样即时推快照（如果人还在线）。
-        try {
-            var online = context.getSource().getServer().getPlayerList()
-                .getPlayer(java.util.UUID.fromString(uuid));
-            if (online != null) {
-                com.asu.ysmrelay.config.RelayConfigSync.send(online);
-            }
-        } catch (IllegalArgumentException malformed) {
-            // uuid 是玩家输入的，格式不对时只影响即时刷新，不影响撤销本身。
-        }
+        refreshPermissions(context, uuid);
         context.getSource().sendSuccess(() -> Component.literal("[ysm-relay] 已撤销 " + uuid + " 的等级"), true);
         return Command.SINGLE_SUCCESS;
+    }
+
+    private static void refreshPermissions(CommandContext<CommandSourceStack> context, String uuid) {
+        try {
+            var online = context.getSource().getServer().getPlayerList().getPlayer(UUID.fromString(uuid));
+            if (online != null) RelayConfigSync.send(online);
+        } catch (IllegalArgumentException malformed) {
+            // 旧名单里的无效 UUID 没有对应的在线玩家。
+        }
     }
 
     private static int levelList(CommandContext<CommandSourceStack> context) {
@@ -206,6 +207,7 @@ public final class RelayCommand {
         var next = new LinkedHashSet<>(RelayConfig.uploadWhitelist());
         next.add(uuid);
         RelayConfig.setUploadWhitelist(next);
+        RelayConfigSync.send(target);
         var name = target.getGameProfile().getName();
         context.getSource().sendSuccess(() -> Component.literal(
             "[ysm-relay] 已加入上传白名单：" + name + "（" + uuid + "）"), true);
@@ -220,6 +222,7 @@ public final class RelayCommand {
             return 0;
         }
         RelayConfig.setUploadWhitelist(next);
+        refreshPermissions(context, raw);
         context.getSource().sendSuccess(() -> Component.literal("[ysm-relay] 已移出上传白名单 " + raw), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -287,8 +290,6 @@ public final class RelayCommand {
         context.getSource().sendSuccess(() -> Component.literal(
             "[ysm-relay] 待审 " + entries.size() + " 条："), false);
         for (var entry : entries) {
-            var dir = com.asu.ysmrelay.upload.PendingQueue.directoryOf(entry.reviewId());
-            var path = dir.resolve(entry.fileName()).toAbsolutePath();
             var shortId = entry.modelId().substring(0, 12);
             var sizeMB = entry.size() / (1024.0 * 1024.0);
             context.getSource().sendSuccess(() -> Component.literal(
@@ -302,15 +303,33 @@ public final class RelayCommand {
 
     private static int approveReview(CommandContext<CommandSourceStack> context) {
         var reviewId = StringArgumentType.getString(context, "review");
-        var message = com.asu.ysmrelay.upload.UploadService.instance().approve(reviewId);
-        context.getSource().sendSuccess(() -> Component.literal("[ysm-relay] " + message), true);
+        var source = context.getSource();
+        var server = source.getServer();
+        com.asu.ysmrelay.upload.ReviewApprovals.approve(server, reviewId, () -> approveSource(source)
+            && (!(source.getEntity() instanceof ServerPlayer player)
+                || server.getPlayerList().getPlayer(player.getUUID()) == player), result -> {
+            if (result.approved()) {
+                source.sendSuccess(() -> Component.literal("[ysm-relay] " + result.message()), true);
+            } else {
+                source.sendFailure(Component.literal("[ysm-relay] " + result.message()));
+            }
+        });
         return Command.SINGLE_SUCCESS;
     }
 
     private static int rejectReview(CommandContext<CommandSourceStack> context) {
         var reviewId = StringArgumentType.getString(context, "review");
-        var message = com.asu.ysmrelay.upload.UploadService.instance().reject(reviewId);
-        context.getSource().sendSuccess(() -> Component.literal("[ysm-relay] " + message), true);
+        return reportRemoval(context.getSource(), com.asu.ysmrelay.upload.UploadService.instance().reject(reviewId), true);
+    }
+
+    private static int reportRemoval(CommandSourceStack source,
+            com.asu.ysmrelay.upload.UploadService.Removal result, boolean broadcast) {
+        var line = Component.literal("[ysm-relay] " + result.message());
+        if (!result.removed()) {
+            source.sendFailure(line);
+            return 0;
+        }
+        source.sendSuccess(() -> line, broadcast);
         return Command.SINGLE_SUCCESS;
     }
 
@@ -321,6 +340,7 @@ public final class RelayCommand {
         var next = new LinkedHashSet<>(RelayConfig.blockedUploaders());
         next.add(uuid);
         RelayConfig.setBlockedUploaders(next);
+        RelayConfigSync.send(target);
         var name = target.getGameProfile().getName();
         context.getSource().sendSuccess(() -> Component.literal(
             "[ysm-relay] 已拉黑 " + name + "（" + uuid + "），之后不再接收他的上传；已入库的模型保持不动"), true);
@@ -336,6 +356,7 @@ public final class RelayCommand {
             return 0;
         }
         RelayConfig.setBlockedUploaders(next);
+        refreshPermissions(context, raw);
         context.getSource().sendSuccess(() -> Component.literal("[ysm-relay] 已解除拉黑 " + raw), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -364,7 +385,7 @@ public final class RelayCommand {
         var root = Commands.literal("relayme");
         root.then(Commands.literal("list").executes(RelayCommand::myUploads));
         root.then(Commands.literal("delete")
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
                 .then(Commands.literal("confirm").executes(RelayCommand::deleteOwn))));
         // 撤回自己还没被审批的内容。
         root.then(Commands.literal("cancel")
@@ -413,9 +434,8 @@ public final class RelayCommand {
             return 0;
         }
         var reviewId = StringArgumentType.getString(context, "review").trim().toLowerCase(Locale.ROOT);
-        var message = com.asu.ysmrelay.upload.UploadService.instance().withdraw(reviewId, player.getUUID());
-        source.sendSuccess(() -> Component.literal("[ysm-relay] " + message), false);
-        return Command.SINGLE_SUCCESS;
+        return reportRemoval(source, com.asu.ysmrelay.upload.UploadService.instance()
+            .withdraw(reviewId, player.getUUID()), false);
     }
 
     /** 删除自己上传的模型。服务端按台账复核归属，删完不进制止名单。 */
@@ -443,15 +463,13 @@ public final class RelayCommand {
         }
         var admin = AuthAdmin.get();
         var server = source.getServer();
-        admin.revokeEverywhere(server, modelId);
-        admin.remove(modelId);
-        var result = ModelPlacement.delete(modelId, entry.fileName());
+        var result = ModelPlacement.deleteOwn(modelId, player.getUUID());
         if (!result.deleted()) {
             source.sendFailure(Component.literal("[ysm-relay] 删除失败：" + result.message()));
             return 0;
         }
-        UploadRegistry.get().remove(modelId);
-        // 不写进「禁止上传」名单：玩家自己删的，应该还能再传回来。
+        admin.revokeEverywhere(server, modelId);
+        admin.remove(modelId);
         ModelPlacement.reloadQuietly("player deleted own upload");
         source.sendSuccess(() -> Component.literal("[ysm-relay] 已删除：" + result.message()), true);
         return Command.SINGLE_SUCCESS;
@@ -474,7 +492,7 @@ public final class RelayCommand {
 
         // 同一个 argument 节点只能出现一次：Brigadier 的子节点表按 name 索引，重复 then 会覆盖前一支。
         var policy = Commands.literal("policy").requires(RelayCommand::manageSource)
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
             .then(Commands.literal("public").executes(context -> policy(context, AuthAdmin.Mode.PUBLIC, List.of())))
             .then(Commands.literal("listed").then(Commands.argument(TARGETS, EntityArgument.players())
                 .executes(context -> policy(context, AuthAdmin.Mode.LISTED, online(context)))))
@@ -485,29 +503,29 @@ public final class RelayCommand {
 
         root.then(Commands.literal("grant").requires(RelayCommand::manageSource)
             .then(Commands.argument(TARGETS, EntityArgument.player())
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
                 .executes(context -> grant(context, true)))));
         root.then(Commands.literal("revoke").requires(RelayCommand::manageSource)
             .then(Commands.argument(TARGETS, EntityArgument.player())
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
                 .executes(context -> grant(context, false)))));
 
         root.then(Commands.literal("move").requires(RelayCommand::manageSource)
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
             .then(Commands.literal("auth").executes(context -> move(context, ModelPlacement.Root.AUTH)))
             .then(Commands.literal("custom").executes(context -> move(context, ModelPlacement.Root.CUSTOM)))));
 
         // 删除是不可逆的，所以要求再打一次 confirm。
         root.then(Commands.literal("delete").requires(RelayCommand::manageSource)
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
             .then(Commands.literal("confirm").executes(context -> deleteModel(context, false)))));
         // 删除并拉黑：删掉内容，同时禁止这个模型再次上传。
         root.then(Commands.literal("deleteblock").requires(RelayCommand::manageSource)
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
             .then(Commands.literal("confirm").executes(context -> deleteModel(context, true)))));
 
         root.then(Commands.literal("block").requires(RelayCommand::manageSource)
-            .then(Commands.argument(MODEL, StringArgumentType.word())
+            .then(Commands.argument(MODEL, StringArgumentType.string())
             .executes(RelayCommand::block)));
         // 模型名可能带空格 / 中文 / 括号，必须用 greedyString，否则在解析阶段就被 word() 拒掉。
         root.then(Commands.literal("unblock").requires(RelayCommand::manageSource)
@@ -658,18 +676,13 @@ public final class RelayCommand {
         }
 
         var derived = new ArrayList<String>();
+        var catalog = YsmBridge.serverModelIds();
         admin.rules().forEach((modelId, rule) -> {
-            var listed = rule.players().contains(player.getUUID());
-            var expected = switch (rule.mode()) {
-                case PUBLIC -> null;
-                case LISTED -> listed;
-                case EXCEPT -> !listed;
-            };
-            if (expected == null || !expected) {
-                return;
-            }
-            if (!grants.contains(modelId)) {
-                derived.add(modelId.toString().substring(0, 12) + "(策略要求已授权但缺失)");
+            if (!catalog.contains(modelId)) return;
+            boolean expected = rule.mode().shouldGrant(rule.players().contains(player.getUUID()),
+                YsmBridge.restricted(modelId));
+            if (expected != grants.contains(modelId)) {
+                derived.add(modelId.toString().substring(0, 12) + (expected ? "(缺少授权)" : "(有多余授权)"));
             }
         });
         if (!derived.isEmpty()) {
@@ -702,14 +715,14 @@ public final class RelayCommand {
 
         var admin = AuthAdmin.get();
         admin.put(modelId, mode, players, "");
-        var placement = ModelPlacement.rootOf(modelId);
+        boolean restricted = YsmBridge.restricted(modelId);
 
         String warning = null;
-        if (mode != AuthAdmin.Mode.PUBLIC && placement == ModelPlacement.Root.CUSTOM) {
+        if (mode != AuthAdmin.Mode.PUBLIC && !restricted) {
             warning = "该模型现在在 custom 根（public），授权不生效。执行 /ysmrelay move "
                 + modelId.toString().substring(0, 12) + " auth 迁移到 auth 根";
-        } else if (mode == AuthAdmin.Mode.PUBLIC && placement == ModelPlacement.Root.AUTH) {
-            warning = "该模型在 auth 根，public 策略只在给所有人授权后才有意义。执行 /ysmrelay refresh";
+        } else if (mode == AuthAdmin.Mode.PUBLIC && restricted) {
+            warning = "该模型受限，public 策略会为所有在线玩家和以后登录的玩家授权";
         }
         var text = "[ysm-relay] " + modelId.toString().substring(0, 12) + " 策略设为 " + mode + "，涉及 "
             + players.size() + " 人";
@@ -756,15 +769,15 @@ public final class RelayCommand {
         var rule = admin.ruleOf(modelId);
 
         if (rule.mode() == AuthAdmin.Mode.PUBLIC) {
-            source.sendFailure(Component.literal("[ysm-relay] 该模型是 public 策略（人人可用），不需要单独授权。"
+            source.sendFailure(Component.literal("[ysm-relay] 该模型没有逐玩家策略。"
                 + "要做逐玩家控制先执行 /ysmrelay policy " + modelId.toString().substring(0, 12) + " listed <玩家>"));
             return 0;
         }
 
         var players = new LinkedHashSet<>(rule.players());
-        var changed = adding ? players.add(player.getUUID()) : players.remove(player.getUUID());
+        var changed = rule.mode().includeFor(adding) ? players.add(player.getUUID()) : players.remove(player.getUUID());
         if (!changed) {
-            var text = player.getGameProfile().getName() + (adding ? " 已在名单里" : " 本来就不在名单里");
+            var text = player.getGameProfile().getName() + (adding ? " 已获授权" : " 已在授权范围外");
             source.sendSuccess(() -> Component.literal("[ysm-relay] " + text), false);
             return Command.SINGLE_SUCCESS;
         }
@@ -772,7 +785,8 @@ public final class RelayCommand {
         admin.applyAll(source.getServer());
 
         var text = (adding ? "已授权 " : "已收回 ") + player.getGameProfile().getName() + " 对 "
-            + modelId.toString().substring(0, 12) + " 的使用权（" + rule.mode() + "）";
+            + modelId.toString().substring(0, 12) + " 的使用权（" + rule.mode() + "）"
+            + (YsmBridge.restricted(modelId) ? "" : "，当前 YSM 目录公开，限制将在移至受限目录后生效");
         source.sendSuccess(() -> Component.literal("[ysm-relay] " + text), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -811,20 +825,18 @@ public final class RelayCommand {
         var admin = AuthAdmin.get();
         var server = source.getServer();
 
-        // 顺序有讲究：先撤在线玩家的 grant，再删文件。反过来会让玩家短暂持有一个已经不存在的模型的授权。
-        admin.revokeEverywhere(server, modelId);
-        admin.remove(modelId);
-
-        var result = ModelPlacement.delete(modelId,
-            UploadRegistry.get().find(modelId).map(UploadRegistry.Entry::fileName).orElse(null));
+        var name = uploadDisplayName(modelId);
+        var result = ModelPlacement.delete(modelId);
         if (!result.deleted()) {
             source.sendFailure(Component.literal("[ysm-relay] " + result.message()));
             return 0;
         }
+        admin.revokeEverywhere(server, modelId);
+        admin.remove(modelId);
         if (block) {
-            // 只有「删除并拉黑」才进禁止名单；普通删除允许玩家再传回来。
-            admin.block(modelId, uploadDisplayName(modelId));
+            admin.block(modelId, name);
         }
+        ModelPlacement.reloadQuietly("admin deleted model");
         var suffix = block ? "，已加入禁止上传名单" : "";
         source.sendSuccess(() -> Component.literal("[ysm-relay] " + result.message() + suffix), true);
         return Command.SINGLE_SUCCESS;
@@ -940,8 +952,7 @@ public final class RelayCommand {
     }
 
     /**
-     * 支持三种写法：完整 64 位十六进制、8 位以上的十六进制前缀、以及
-     * {@code local:auth/xxx.mxc} 这样的公开目录地址。
+     * 支持完整 relay 键、至少八位的十六进制前缀，以及用引号括起的原生标识或目录地址。
      */
     private static Resolution resolveModel(String token) {
         var ids = YsmBridge.serverModelIds();
@@ -980,6 +991,13 @@ public final class RelayCommand {
                 : Resolution.fail("前缀 " + lower + " 匹配到 " + matches + " 个模型，请给更多位数");
         }
 
+        if (text.contains("/") || text.startsWith("hash:")) {
+            for (var candidate : ids) {
+                if (YsmBridge.identity(candidate).filter(text::equals).isPresent()) {
+                    return Resolution.ok(candidate);
+                }
+            }
+        }
         if (text.indexOf(':') >= 0) {
             var found = new LinkedHashMap<Hash256, String>();
             for (var candidate : ids) {
@@ -995,7 +1013,7 @@ public final class RelayCommand {
                 : Resolution.fail("地址 " + text + " 对应多个模型（同名不同内容），请改用哈希前缀");
         }
 
-        return Resolution.fail("无法识别的模型写法：" + text + "（给 64 位哈希、哈希前缀，或 local:auth/xxx.mxc）");
+        return Resolution.fail("无法识别的模型写法：" + text + "（请用哈希前缀或带引号的模型 ID / 目录地址）");
     }
 
     /** 列出模型级禁止上传名单，每页 8 条，可按名字或哈希前缀解除。 */

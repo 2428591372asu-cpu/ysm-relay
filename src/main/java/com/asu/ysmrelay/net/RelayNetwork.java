@@ -5,6 +5,10 @@ import com.asu.ysmrelay.net.msg.ConfigSnapshot;
 import com.asu.ysmrelay.net.msg.ConfigUpdate;
 import com.asu.ysmrelay.net.msg.DataReply;
 import com.asu.ysmrelay.net.msg.DataRequest;
+import com.asu.ysmrelay.net.msg.PreviewAttachment;
+import com.asu.ysmrelay.net.msg.PreviewReply;
+import com.asu.ysmrelay.net.msg.PreviewReceipt;
+import com.asu.ysmrelay.net.msg.PreviewRequest;
 import com.asu.ysmrelay.net.msg.ProbeReply;
 import com.asu.ysmrelay.net.msg.UploadAbort;
 import com.asu.ysmrelay.net.msg.UploadChunk;
@@ -33,12 +37,10 @@ public final class RelayNetwork {
     /**
      * 通道协议版本。加减消息或改字段都要 +1。
      *
-     * <p>v2（2026-11-04）：{@code ProbeReply} 的 status 改用 {@code UploadResult} 的唯一值域
-     * （{@code ALLOWED} 由 0 变 -1，整表重排），并新增 {@code rateLimitBytesPerSecond} 字段。
-     * 老客户端 v1 的 {@code decode} 读不出新布局，所以必须升版本 —— 靠
-     * {@link NetworkRegistry#acceptMissingOr(String)} 让版本不符的客户端进服但用不了上传。
+     * <p>v12 允许上传者为缺图的待审模型补交一张小图，标记图片来源。
+     * 没有安装 relay 的对端仍可加入。安装了 relay 时，两端需要使用相同的通道版本。
      */
-    public static final String PROTOCOL_VERSION = "10";
+    public static final String PROTOCOL_VERSION = "13";
 
     public static final ResourceLocation CHANNEL_NAME = new ResourceLocation("ysm_relay", "upload");
 
@@ -53,6 +55,10 @@ public final class RelayNetwork {
     private static final int ID_CONFIG_UPDATE = 8;
     private static final int ID_DATA_REQUEST = 9;
     private static final int ID_DATA_REPLY = 10;
+    private static final int ID_PREVIEW_REQUEST = 11;
+    private static final int ID_PREVIEW_REPLY = 12;
+    private static final int ID_PREVIEW_ATTACHMENT = 13;
+    private static final int ID_PREVIEW_RECEIPT = 14;
 
     private static SimpleChannel channel;
 
@@ -132,6 +138,28 @@ public final class RelayNetwork {
             .consumerMainThread(UploadResult::handle)
             .add();
 
+        created.messageBuilder(PreviewRequest.class, ID_PREVIEW_REQUEST, NetworkDirection.PLAY_TO_SERVER)
+            .encoder(PreviewRequest::encode)
+            .decoder(PreviewRequest::decode)
+            .consumerMainThread(PreviewRequest::handle)
+            .add();
+        created.messageBuilder(PreviewReply.class, ID_PREVIEW_REPLY, NetworkDirection.PLAY_TO_CLIENT)
+            .encoder(PreviewReply::encode)
+            .decoder(PreviewReply::decode)
+            .consumerMainThread(PreviewReply::handle)
+            .add();
+
+        created.messageBuilder(PreviewAttachment.class, ID_PREVIEW_ATTACHMENT, NetworkDirection.PLAY_TO_SERVER)
+            .encoder(PreviewAttachment::encode)
+            .decoder(PreviewAttachment::decode)
+            .consumerMainThread(PreviewAttachment::handle)
+            .add();
+
+        created.messageBuilder(PreviewReceipt.class, ID_PREVIEW_RECEIPT, NetworkDirection.PLAY_TO_CLIENT)
+            .encoder(PreviewReceipt::encode)
+            .decoder(PreviewReceipt::decode)
+            .consumerMainThread(PreviewReceipt::handle)
+            .add();
         channel = created;
     }
 
@@ -150,6 +178,10 @@ public final class RelayNetwork {
     }
 
     /** 发到服务端。 */
+    public static <MSG> void toServer(net.minecraft.network.Connection connection, MSG message) {
+        channel().sendTo(message, connection, NetworkDirection.PLAY_TO_SERVER);
+    }
+
     public static <MSG> void toServer(MSG message) {
         channel().sendToServer(message);
     }
